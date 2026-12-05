@@ -33,8 +33,19 @@ public enum CacheDetail: String, Sendable {
     case paged
     /// The on-disk L2 cache.
     case disk
+    /// An entry of the disk tier kept resident in RAM after its store or an earlier read (the
+    /// opt-in RAM tier, see ``DiskCache/residentByteBudget``). Restored exactly like ``disk`` (the
+    /// hit carries `diskArrays`); only the source of the bytes differs.
+    case memory
+    /// An entry of the disk tier whose file is still being written (write-behind): served from the
+    /// writer's payload, the same content-addressed bytes the file will hold. Not resident: it
+    /// occurs with the SSD-only default, and the payload is released once the file lands.
+    case diskPending
     /// No cache tier had a match.
     case miss
+
+    /// The hit carries a disk-tier payload (`diskArrays`): ``disk``, ``memory`` or ``diskPending``.
+    public var isDiskTierEntry: Bool { self == .disk || self == .memory || self == .diskPending }
 }
 
 // MARK: - CacheFetchResult
@@ -111,6 +122,21 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// Applies to every resident coordinator on this root without unloading
     /// models. Raises take effect immediately; decreases are enforced on the
     /// next serialized store, so a settings edit never deletes synchronously.
+    /// Process-wide interactive main-chat chain IDs whose disk prefix snapshots
+    /// must not be displaced by subagents, background workflows, or API traffic.
+    private static let protectedChainsLock = OSAllocatedUnfairLock(initialState: Set<String>())
+
+    /// Register the active interactive main-chat chain IDs protected from
+    /// eviction by non-protected background/subagent/API runs.
+    public static func setProtectedChains(_ chainIds: Set<String>) {
+        protectedChainsLock.withLock { $0 = chainIds }
+    }
+
+    /// Snapshot of currently protected interactive chain IDs.
+    public static var protectedChains: Set<String> {
+        protectedChainsLock.withLock { $0 }
+    }
+
     public func updateDiskCap(bytes: Int) {
         CombinedDiskCacheQuotaLock.shared.lock()
         defer { CombinedDiskCacheQuotaLock.shared.unlock() }
@@ -125,6 +151,10 @@ public final class CacheCoordinator: @unchecked Sendable {
 
     /// The SSM state companion cache for hybrid models.
     public let ssmStateCache: SSMStateCache
+
+    /// Pure in-RAM exact-boundary store used when `enableDiskCache == false` and
+    /// `residentEntryBytes > 0` (user toggled Keep Cache in RAM with SSD cache off).
+    let memoryBoundaryStore: ExactBoundaryMemoryStore?
 
     /// Whether the model has hybrid (attention + SSM) layers.
     private var _isHybrid: Bool = false
@@ -244,8 +274,12 @@ public final class CacheCoordinator: @unchecked Sendable {
                 indexMigrationBusyTimeoutMs: diskIndexMigrationBusyTimeoutMs,
                 indexBusyTimeoutMs: diskIndexBusyTimeoutMs,
                 now: now)
+            self.memoryBoundaryStore = nil
         } else {
             self.diskCache = nil
+            self.memoryBoundaryStore = config.residentEntryBytes > 0
+                ? ExactBoundaryMemoryStore(modelKey: config.modelKey, byteBudget: 0)
+                : nil
         }
         self.diskCache?.writeBehind = config.diskWriteBehind
         self.diskRootKey = self.diskCache?.cacheDir.standardizedFileURL.path
@@ -271,8 +305,52 @@ public final class CacheCoordinator: @unchecked Sendable {
                 sharedQuotaRoot: baseDir)
         }
 
+        syncDiskResidentBudget()
         importCompanionAccountingOncePerRoot()
         enforceCombinedDiskQuota()
+    }
+
+    /// True when the disk tier's resident RAM cache owns in-RAM retention for
+    /// this coordinator instead of block-aligned paged KV.
+    ///
+    /// Exact-boundary topologies — hybrid SSM/linear-attention models
+    /// (Qwen 3.5/3.8, Ling, Nemotron), rotating-companion models (Gemma 4),
+    /// and paged-incompatible models (DSV4, ERNIE, ZAYA) — require exact
+    /// prompt-boundary state rather than arbitrary block-aligned slices.
+    /// Keeping their serialized v2 payloads resident in `DiskCache` gives 100%
+    /// in-RAM hit coverage on repeated and growing turns without double-storing
+    /// blocks in `pagedCache`.
+    public var usesExactBoundaryResidentRAMTier: Bool {
+        guard initialConfig.residentEntryBytes > 0 else { return false }
+        guard diskCache != nil || memoryBoundaryStore != nil else { return false }
+        if !initialConfig.usePagedCache { return true }
+        return lock.withLock {
+            _isPagedIncompatible || _isHybrid || _requiresPagedBoundaryCompanion
+        }
+    }
+
+    /// True when block-aligned paged RAM caching (`pagedCache`) is the active
+    /// in-RAM tier for this coordinator (i.e. paged caching is enabled and NOT
+    /// superseded by `isPagedIncompatible` or `usesExactBoundaryResidentRAMTier`).
+    public var usesPagedTier: Bool {
+        pagedCache != nil && !isPagedIncompatible && !usesExactBoundaryResidentRAMTier
+    }
+
+    /// Live stats for the exact-boundary in-RAM tier (disk-backed resident RAM
+    /// or pure in-RAM boundary store when SSD caching is disabled).
+    public var exactBoundaryResidentStats: (entries: Int, bytes: Int, hits: Int) {
+        if let diskCache {
+            return diskCache.residentStats
+        }
+        return memoryBoundaryStore?.stats ?? (0, 0, 0)
+    }
+
+    private func syncDiskResidentBudget() {
+        let budget = usesExactBoundaryResidentRAMTier
+            ? max(0, initialConfig.residentEntryBytes)
+            : 0
+        diskCache?.residentByteBudget = budget
+        memoryBoundaryStore?.byteBudget = budget
     }
 
     /// Whether quota and stats read companion bytes from the index. False on
@@ -360,7 +438,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         // "no companions" would commit, mark the root done, and leave every
         // companion in it uncounted for good. Not committed; retried later.
         guard let companions = companionStore.listedQuotaEntries() else {
-            FileHandle.standardError.write(Data(
+            RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/disk-index] companion import reason=\(reason) committed=false "
                     + "companion directory could not be listed or examined\n").utf8))
             return false
@@ -392,7 +470,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                 "unindexedPayloadsRemoved=\(counts.unindexedPayloadsRemoved)",
             ]
             let line = "[vmlx][cache/disk-index] companion import " + fields.joined(separator: " ") + "\n"
-            FileHandle.standardError.write(Data(line.utf8))
+            RuntimeDiagnostics.write(Data(line.utf8))
         }
         return summary != nil
     }
@@ -491,6 +569,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                     ?? _requiresRecurrentSSMCompanion)
                 : false
         }
+        syncDiskResidentBudget()
     }
 
     /// Whether the model is hybrid (has both attention and SSM layers).
@@ -595,7 +674,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             return nil
         }
         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
-            FileHandle.standardError.write(Data(
+            RuntimeDiagnostics.write(Data(
                 "[vmlx][cache/canonical-required] accepted=\(boundary) layers=\(staged.count) chunk=\(chunk)\n".utf8))
         }
         return (staged, boundary)
@@ -606,7 +685,7 @@ public final class CacheCoordinator: @unchecked Sendable {
     /// boundary snapshot — the hybrid stripped boundary in particular costs a
     /// retained cache copy or, failing that, a whole extra prefill.
     public var canPersistBoundaries: Bool {
-        (pagedCache != nil && !isPagedIncompatible) || diskCache != nil
+        (pagedCache != nil && !isPagedIncompatible) || diskCache != nil || usesExactBoundaryResidentRAMTier
     }
 
     /// 2026-05-04: mark the model as paged-incompatible (DSV4 hybrid pool
@@ -621,6 +700,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                 _requiresPagedBoundaryCompanion = false
             }
         }
+        syncDiskResidentBudget()
     }
 
     /// Require an exact-boundary typed companion beside paged KV blocks.
@@ -633,6 +713,7 @@ public final class CacheCoordinator: @unchecked Sendable {
                 _isPagedIncompatible = false
             }
         }
+        syncDiskResidentBudget()
     }
 
     /// Set the chat template's generation-prompt suffix tokens (computed once
@@ -846,7 +927,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         }
         func ftrace(_ msg: String) {
             if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     ("[vmlx][cache/fetch] \(msg) tokens=\(tokens.count) skipExactDisk=\(skipExactDiskBoundary) "
                         + "salt=\(mediaSalt.map { String($0.prefix(12)) } ?? "none")\n").utf8))
             }
@@ -881,7 +962,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         // would silently restore zero tokens (DSV4 layers aren't KV-bearing
         // in the paged taxonomy), and the disk tier — which DOES handle
         // DSV4 via `LayerKind.deepseekV4` — would never get consulted.
-        let skipPaged = isPagedIncompatible
+        let skipPaged = isPagedIncompatible || usesExactBoundaryResidentRAMTier
 
         // Tier 1: Paged cache (in-memory). The request salt is probed over
         // the whole prompt; a media-independent prefix is then probed under
@@ -980,9 +1061,11 @@ public final class CacheCoordinator: @unchecked Sendable {
                 // Do not make rejected hybrid candidates hot: no recency
                 // touch and no hit until one is accepted.
                 let arrays: [String: MLXArray]
+                let source: DiskCache.FetchSource
                 switch diskCache.fetchCandidate(tokens: prefix, mediaSalt: probeSalt) {
-                case .arrays(let found):
+                case .arrays(let found, let from):
                     arrays = found
+                    source = from
                 case .miss:
                     // A miss here means the content-addressed key over this
                     // prefix found no row; a rejection below means the row
@@ -999,23 +1082,36 @@ public final class CacheCoordinator: @unchecked Sendable {
                     ftrace("probe boundary=\(boundary) skipped: restore was rejected earlier\(saltTag)")
                     return nil
                 }
-                let ssmStates = resolveSSMStates(
-                    forTokens: prefix,
-                    boundary: boundary,
-                    diskArrays: arrays,
-                    mediaSalt: probeSalt,
-                    chainId: chainId)
+                // When the v2 payload carries recurrent state natively in-file
+                // (`mamba_{i}_state0/1`, ZAYA CCA) and no separate sidecar is
+                // required, skip the `SSMStateCache` / `SSMCompanionDiskStore`
+                // lookup: the store path intentionally did not write a sidecar,
+                // so probing it always misses in RAM + SQLite and records a
+                // spurious `ssmStats.misses` increment on every real L2 hit.
+                let hasNativeV2Recurrent =
+                    isHybrid
+                    && !requiresSeparateRecurrentPayload
+                    && TQDiskSerializer.formatVersion(of: arrays) >= 2
+                let ssmStates: [MLXArray]? = hasNativeV2Recurrent
+                    ? nil
+                    : resolveSSMStates(
+                        forTokens: prefix,
+                        boundary: boundary,
+                        diskArrays: arrays,
+                        mediaSalt: probeSalt,
+                        chainId: chainId)
                 if hasRequiredHybridSSM(ssmStates, diskArrays: arrays) {
                     touchSuccessfulDiskRestore(
                         matchedTokens: prefix,
                         matchedBoundary: boundary,
                         mediaSalt: probeSalt,
-                        chainId: chainId)
-                    ftrace("HIT disk boundary=\(boundary) remaining=\(tokens.count - boundary) ssm=\(ssmStates?.count ?? -1) fmtV=\(TQDiskSerializer.formatVersion(of: arrays))\(saltTag)")
+                        chainId: chainId,
+                        touchCompanion: !hasNativeV2Recurrent)
+                    ftrace("HIT \(source.detail.rawValue) boundary=\(boundary) remaining=\(tokens.count - boundary) ssm=\(ssmStates?.count ?? -1) fmtV=\(TQDiskSerializer.formatVersion(of: arrays))\(saltTag)")
                     return .hit(
                         matchedTokens: boundary,
                         remainingTokens: Array(tokens.dropFirst(boundary)),
-                        detail: .disk,
+                        detail: source.detail,
                         blocks: [],
                         ssmStates: ssmStates,
                         diskArrays: arrays
@@ -1098,6 +1194,62 @@ public final class CacheCoordinator: @unchecked Sendable {
                     return hit
                 }
             }
+        } else if usesExactBoundaryResidentRAMTier, let memoryBoundaryStore {
+            func memoryHit(boundary: Int) -> CacheFetchResult? {
+                guard boundary > 0, boundary <= tokens.count else { return nil }
+                let prefix = boundary == tokens.count ? tokens : Array(tokens.prefix(boundary))
+                for probeSalt in saltsToProbe(boundary: boundary) {
+                    guard let arrays = memoryBoundaryStore.fetch(
+                        tokens: prefix, mediaSalt: probeSalt, countHit: false)
+                    else { continue }
+                    let hasNativeV2Recurrent =
+                        isHybrid
+                        && !requiresSeparateRecurrentPayload
+                        && TQDiskSerializer.formatVersion(of: arrays) >= 2
+                    let ssmStates: [MLXArray]? = hasNativeV2Recurrent
+                        ? nil
+                        : resolveSSMStates(
+                            forTokens: prefix,
+                            boundary: boundary,
+                            diskArrays: arrays,
+                            mediaSalt: probeSalt,
+                            chainId: chainId)
+                    if hasRequiredHybridSSM(ssmStates, diskArrays: arrays) {
+                        _ = memoryBoundaryStore.fetch(
+                            tokens: prefix, mediaSalt: probeSalt, countHit: true)
+                        ftrace("HIT memory-only boundary=\(boundary) remaining=\(tokens.count - boundary)")
+                        return .hit(
+                            matchedTokens: boundary,
+                            remainingTokens: Array(tokens.dropFirst(boundary)),
+                            detail: .memory,
+                            blocks: [],
+                            ssmStates: ssmStates,
+                            diskArrays: arrays)
+                    }
+                }
+                return nil
+            }
+            var tried = Set<Int>()
+            let preferredBoundaries = skipExactDiskBoundary
+                ? [tokens.count - 1]
+                : [tokens.count, tokens.count - 1]
+            for boundary in preferredBoundaries where boundary > 0 {
+                tried.insert(boundary)
+                if let hit = memoryHit(boundary: boundary) { return hit }
+            }
+            let preferredSafeSeeds = skipExactDiskBoundary
+                ? preferredDiskBoundaries.compactMap { $0 > 1 ? $0 - 1 : nil }
+                : []
+            let candidates = Set(
+                memoryBoundaryStore.candidateTokenCounts(maxTokens: tokens.count, limit: 256)
+                    + preferredDiskBoundaries
+                    + preferredSafeSeeds
+            ).sorted(by: >)
+            for boundary in candidates {
+                guard !skipExactDiskBoundary || boundary != tokens.count else { continue }
+                guard tried.insert(boundary).inserted else { continue }
+                if let hit = memoryHit(boundary: boundary) { return hit }
+            }
         }
 
         // All tiers missed
@@ -1161,8 +1313,18 @@ public final class CacheCoordinator: @unchecked Sendable {
         reason: String,
         mediaIndependentPrefix: MediaIndependentPrefix? = nil
     ) {
-        guard let diskCache, boundary > 0, boundary <= tokens.count else { return }
+        guard boundary > 0, boundary <= tokens.count else { return }
         let prefix = boundary == tokens.count ? tokens : Array(tokens.prefix(boundary))
+        if diskCache == nil, let memoryBoundaryStore {
+            memoryBoundaryStore.dropEntry(tokens: prefix, mediaSalt: mediaSalt)
+            if let boundarySalt = mediaIndependentPrefix?.salt(forBoundary: boundary),
+               boundarySalt != mediaSalt
+            {
+                memoryBoundaryStore.dropEntry(tokens: prefix, mediaSalt: boundarySalt)
+            }
+            return
+        }
+        guard let diskCache else { return }
         // The served row sits under whichever salt `fetch` probed for this
         // boundary; marking a key with no served payload changes nothing.
         var salts: [String?] = [mediaSalt]
@@ -1177,7 +1339,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         }
         if marked || ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
             // Said once per payload: it explains a full prefill after a hit.
-            FileHandle.standardError.write(Data(
+            RuntimeDiagnostics.write(Data(
                 ("[vmlx][cache/restore] disk restore rejected boundary=\(boundary) "
                     + "tokens=\(tokens.count) marked=\(marked) reason=\(reason)\n").utf8))
         }
@@ -1189,6 +1351,9 @@ public final class CacheCoordinator: @unchecked Sendable {
         tokens: [Int],
         mediaSalt: String? = nil
     ) -> Bool {
+        if diskCache == nil, usesExactBoundaryResidentRAMTier, let memoryBoundaryStore {
+            return memoryBoundaryStore.hasEntry(tokens: tokens, mediaSalt: mediaSalt)
+        }
         let needsSeparate = isHybrid && requiresSeparateRecurrentPayload
         let needsNative = isHybrid && requiresRecurrentSSMCompanion && !needsSeparate
         guard diskCache?.hasValidatedEntry(
@@ -1214,6 +1379,9 @@ public final class CacheCoordinator: @unchecked Sendable {
         tokens: [Int],
         mediaSalt: String? = nil
     ) -> Bool {
+        if diskCache == nil, usesExactBoundaryResidentRAMTier, let memoryBoundaryStore {
+            return memoryBoundaryStore.hasEntry(tokens: tokens, mediaSalt: mediaSalt)
+        }
         // Match the disk writer's ownership contract. Mamba state is already
         // native in-file; ArraysCache and unknown topologies still need their
         // complete sidecar. A paged hit has its own companion admission gate:
@@ -1305,7 +1473,8 @@ public final class CacheCoordinator: @unchecked Sendable {
         matchedTokens: [Int],
         matchedBoundary: Int,
         mediaSalt: String?,
-        chainId: String? = nil
+        chainId: String? = nil,
+        touchCompanion: Bool = true
     ) {
         guard let diskCache else { return }
         let recency = Date()
@@ -1320,7 +1489,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             diskCache.assignChain(tokens: matchedTokens, mediaSalt: mediaSalt, chainId: chainId)
         }
         diskCache.recordAcceptedHit()
-        if isHybrid {
+        if isHybrid, touchCompanion {
             _ = ssmStateCache.diskStore?.touchRecency(
                 tokens: matchedTokens,
                 boundary: matchedBoundary,
@@ -1418,7 +1587,29 @@ public final class CacheCoordinator: @unchecked Sendable {
         chainId: String? = nil,
         isStableRoot: Bool = false,
         isResumeBoundary: Bool = false,
-        isPostAnswer: Bool = false
+        isPostAnswer: Bool = false,
+        pagedOnly: Bool = false
+    ) {
+        storeAfterGeneration(
+            promptTokens: promptTokens, perLayerData: perLayerData, ssmStates: ssmStates,
+            cache: cache, mediaSalt: mediaSalt, chainId: chainId,
+            isStableRoot: isStableRoot, isResumeBoundary: isResumeBoundary,
+            isPostAnswer: isPostAnswer, dflash2Context: nil, pagedOnly: pagedOnly)
+    }
+
+    /// Optional conditioning shares the target payload's lifetime and quota.
+    func storeAfterGeneration(
+        promptTokens: [Int],
+        perLayerData: [(keys: MLXArray, values: MLXArray)?],
+        ssmStates: [MLXArray]?,
+        cache: [any KVCache]? = nil,
+        mediaSalt: String? = nil,
+        chainId: String? = nil,
+        isStableRoot: Bool = false,
+        isResumeBoundary: Bool = false,
+        isPostAnswer: Bool = false,
+        dflash2Context: DFlash2PrefixContext?,
+        pagedOnly: Bool = false
     ) {
         var trace = CacheFinalizationTrace("coordinator-store", tokens: promptTokens.count)
         defer { trace.mark("return") }
@@ -1449,7 +1640,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             let offsets = Set(cacheBoundaryLeafOffsets(cache))
             if totalTokens <= 0 || offsets.isEmpty || offsets.contains(where: { $0 != totalTokens }) {
                 if traceCacheStore {
-                    FileHandle.standardError.write(Data(
+                    RuntimeDiagnostics.write(Data(
                         ("[vmlx][cache/store] REFUSED offset/key mismatch"
                             + " tokens=\(totalTokens) offsets=\(offsets.sorted())\n").utf8))
                 }
@@ -1465,25 +1656,30 @@ public final class CacheCoordinator: @unchecked Sendable {
         // Derive the payload here, where the coordinator knows that paged RAM
         // caching is actually enabled. Keeping this conditional avoids
         // decompressing TurboQuant state when the user left paged caching off.
+        let skipPagedStore = isPagedIncompatible || usesExactBoundaryResidentRAMTier
         let effectivePerLayerData: [(keys: MLXArray, values: MLXArray)?]
         if perLayerData.isEmpty,
            pagedCache != nil,
-           !isPagedIncompatible,
+           !skipPagedStore,
            let cache,
            (!cacheCannotUsePagedCoordinatorRestore(cache)
                 || cacheCanUsePagedWithRotatingCompanion(cache))
         {
             effectivePerLayerData = extractLayerData(from: cache)
+        } else if skipPagedStore {
+            effectivePerLayerData = []
         } else {
             effectivePerLayerData = perLayerData
         }
 
         // Split per-layer full-sequence data into per-block chunks.
-        let blockLayerData = splitLayerDataIntoBlocks(
-            effectivePerLayerData, blockSize: blockSize, totalTokens: totalTokens)
+        let blockLayerData = skipPagedStore
+            ? []
+            : splitLayerDataIntoBlocks(
+                effectivePerLayerData, blockSize: blockSize, totalTokens: totalTokens)
         let hasPagedKVPayload = blockLayerData.contains { !$0.isEmpty }
         let pagedBoundaryCompanion: [String: MLXArray]?
-        if requiresPagedBoundaryCompanion, let cache {
+        if !skipPagedStore, requiresPagedBoundaryCompanion, let cache {
             pagedBoundaryCompanion = TQDiskSerializer.serializePagedRotatingCompanion(
                 cache: cache,
                 expectedOffset: totalTokens)
@@ -1505,16 +1701,14 @@ public final class CacheCoordinator: @unchecked Sendable {
                 + "blocks=\(blockLayerData.count) payload=\(hasPagedKVPayload) "
                 + "companion=\(pagedBoundaryCompanion != nil) "
                 + "rotatingOffsets=\(uniqueRotatingOffsets)\n"
-            FileHandle.standardError.write(Data(message.utf8))
+            RuntimeDiagnostics.write(Data(message.utf8))
         }
 
         trace.mark("geometry-and-paged-companion")
-        // Store in paged cache (skip when the model is paged-incompatible —
-        // see `isPagedIncompatible` above). Recurrent-only/state-only caches
-        // must not publish token hashes without any restorable KV payload;
-        // doing so would suppress the valid typed disk fallback on fetch.
+        // Store in paged cache (skip when the model is paged-incompatible or
+        // when the exact-boundary resident RAM tier owns retention).
         var publishedPagedPayload = false
-        if !isPagedIncompatible,
+        if !skipPagedStore,
            hasPagedKVPayload,
            hasRequiredPagedCompanion,
            let pagedCache
@@ -1528,6 +1722,9 @@ public final class CacheCoordinator: @unchecked Sendable {
         }
 
         trace.mark("paged-store")
+        if pagedOnly {
+            return
+        }
         // Build the disk payload before entering the linked-store transaction.
         //
         // SLIDING-1: when the raw cache is available, use the v2
@@ -1554,8 +1751,9 @@ public final class CacheCoordinator: @unchecked Sendable {
         // restore path ever applying them.
         let persistSeparateRecurrentPayload =
             isHybrid && (requiresSeparateRecurrentPayload || publishedPagedPayload)
+        let usesExactBoundaryStore = diskCache != nil || (usesExactBoundaryResidentRAMTier && memoryBoundaryStore != nil)
         var diskArrays: [String: MLXArray]?
-        if diskCache != nil {
+        if usesExactBoundaryStore {
             if let cache {
                 let arrays = TQDiskSerializer.serialize(
                     cache: cache,
@@ -1578,6 +1776,32 @@ public final class CacheCoordinator: @unchecked Sendable {
                     }
                 }
                 if !arrays.isEmpty {
+                    diskArrays = arrays
+                }
+            }
+        }
+
+        if let context = dflash2Context, var arrays = diskArrays {
+            let cap: Int64
+            if let diskCache {
+                cap = Int64(max(1, diskCache.maxSizeBytes))
+            } else if let memoryBoundaryStore {
+                cap = Int64(max(1, memoryBoundaryStore.byteBudget))
+            } else {
+                cap = 0
+            }
+            if cap > 0 {
+                let baseBytes = IndexedBytes.total(arrays.values.map { Int64($0.nbytes) })
+                let companionBytes =
+                    persistSeparateRecurrentPayload
+                    ? IndexedBytes.total((ssmStates ?? []).map { Int64($0.nbytes) }) : 0
+                let reserved = IndexedBytes.sum(IndexedBytes.sum(baseBytes, companionBytes), 131_072)
+                let available = cap - min(cap, reserved)
+                // Optional acceleration must never turn an otherwise valid KV store into a miss.
+                if let extra = context.diskArrays(at: promptTokens.count, byteBudget: available),
+                    extra.keys.allSatisfy({ arrays[$0] == nil })
+                {
+                    arrays.merge(extra) { existing, _ in existing }
                     diskArrays = arrays
                 }
             }
@@ -1646,7 +1870,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             let payload = IndexedBytes.sum(kvBytes, companionBytes)
             if payload > cap {
                 if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
-                    FileHandle.standardError.write(Data(
+                    RuntimeDiagnostics.write(Data(
                         ("[vmlx][cache/disk-store] SKIP oversized count=\(tokens.count) "
                             + "bytes=\(payload) cap=\(cap) chain=\(chainId ?? "nil")\n").utf8))
                 }
@@ -1670,30 +1894,34 @@ public final class CacheCoordinator: @unchecked Sendable {
         // same lock.
         var deferred = false
         if let diskArrays, !diskArrays.isEmpty {
-            let isHybrid = isHybrid
-            deferred = diskCache?.store(
-                tokens: tokens,
-                arrays: diskArrays,
-                mediaSalt: mediaSalt,
-                enforceQuota: !usesCombinedQuota,
-                chainId: chainId,
-                isStableRoot: isStableRoot,
-                isResumeBoundary: isResumeBoundary,
-                isPostAnswer: isPostAnswer,
-                allowWriteBehind: !storesCompanion,
-                afterPublish: { [self] finalizedChainId in
-                    if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.lock() }
-                    defer { if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.unlock() } }
+            if let diskCache {
+                let isHybrid = isHybrid
+                deferred = diskCache.store(
+                    tokens: tokens,
+                    arrays: diskArrays,
+                    mediaSalt: mediaSalt,
+                    enforceQuota: !usesCombinedQuota,
+                    chainId: chainId,
+                    isStableRoot: isStableRoot,
+                    isResumeBoundary: isResumeBoundary,
+                    isPostAnswer: isPostAnswer,
+                    allowWriteBehind: !storesCompanion,
+                    afterPublish: { [self] finalizedChainId in
+                        if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.lock() }
+                        defer { if usesCombinedQuota { CombinedDiskCacheQuotaLock.shared.unlock() } }
+                        adoptEarlyCompanion(tokens: tokens, mediaSalt: mediaSalt)
+                        if usesCombinedQuota {
+                            enforceCombinedDiskQuotaLocked(activeChain: finalizedChainId)
+                        } else {
+                            enforceCombinedDiskQuota(activeChain: finalizedChainId)
+                        }
+                        diskCache.reconcileCapacityPressure(chainId: finalizedChainId, requiresCompanion: isHybrid)
+                    })
+                if !deferred, !storesCompanion {
                     adoptEarlyCompanion(tokens: tokens, mediaSalt: mediaSalt)
-                    if usesCombinedQuota {
-                        enforceCombinedDiskQuotaLocked(activeChain: finalizedChainId)
-                    } else {
-                        enforceCombinedDiskQuota(activeChain: finalizedChainId)
-                    }
-                    diskCache?.reconcileCapacityPressure(chainId: finalizedChainId, requiresCompanion: isHybrid)
-                }) ?? false
-            if !deferred, !storesCompanion {
-                adoptEarlyCompanion(tokens: tokens, mediaSalt: mediaSalt)
+                }
+            } else if usesExactBoundaryResidentRAMTier, let memoryBoundaryStore {
+                memoryBoundaryStore.store(tokens: tokens, arrays: diskArrays, mediaSalt: mediaSalt)
             }
         }
         if deferred { return }
@@ -1958,7 +2186,8 @@ public final class CacheCoordinator: @unchecked Sendable {
 
         let selectStart = DispatchTime.now().uptimeNanoseconds
         let plan = DiskQuotaPlanner.plan(
-            rows: rows, capBytes: planCap, activeChain: activeChain, activeModelKey: diskCache.modelKey)
+            rows: rows, capBytes: planCap, activeChain: activeChain,
+            activeModelKey: diskCache.modelKey, protectedChains: Self.protectedChains)
         let selectMs = msSince(selectStart)
         guard !plan.evict.isEmpty else { return }
 
@@ -2043,7 +2272,7 @@ public final class CacheCoordinator: @unchecked Sendable {
             // Same leading keys as the directory-walk line; `ms` and `event`
             // are appended. An index pass never removes an orphan on sight, so
             // that count is always 0 here.
-            FileHandle.standardError.write(Data(
+            RuntimeDiagnostics.write(Data(
                 "[vmlx][cache/disk-quota] before=\(plan.totalBefore) after=\(max(0, plan.totalAfter)) max=\(maxBytes) logicalEvictions=\(evictedGroups) kvEvicted=\(removedKV.count) companionEvicted=\(removedCompanions.count) legacyCompanionEvicted=\(removedLegacy.count) orphanCompanionEvicted=0 deleteFailures=\(evictKV.count - removedKV.count + companionsStillOnDisk.count) source=index ms=\(String(format: "%.3f", totalMs)) rowsMs=\(String(format: "%.3f", rowsMs)) selectMs=\(String(format: "%.3f", selectMs)) deleteMs=\(String(format: "%.3f", deleteMs)) event=\(confirmedEvent?.kind.rawValue ?? "none") chain=\(activeChain ?? "none")\n".utf8))
         }
     }
@@ -2143,7 +2372,7 @@ public final class CacheCoordinator: @unchecked Sendable {
         }
 
         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
-            FileHandle.standardError.write(Data(
+            RuntimeDiagnostics.write(Data(
                 "[vmlx][cache/disk-quota] before=\(plan.totalBefore) after=\(max(0, plan.remaining)) max=\(maxBytes) logicalEvictions=\(evictedGroups) kvEvicted=\(removedKV.count) companionEvicted=\(removedCompanions.count) legacyCompanionEvicted=\(legacyCompanionEvicted) orphanCompanionEvicted=\(orphaned.count) deleteFailures=\(evictKV.count - removedKV.count + evictCompanion.count - removedCompanions.count) source=walk\n".utf8))
         }
     }
@@ -2201,6 +2430,9 @@ public final class CacheCoordinator: @unchecked Sendable {
     public func releaseVolatile() {
         pagedCache?.clear()
         ssmStateCache.clear()
+        // The disk tier's resident payloads are RAM copies of files that stay on the SSD.
+        diskCache?.releaseResidentEntries()
+        memoryBoundaryStore?.releaseAll()
     }
 
     /// Wait for disk stores still being written in the background (``DiskCache`` write-behind) to

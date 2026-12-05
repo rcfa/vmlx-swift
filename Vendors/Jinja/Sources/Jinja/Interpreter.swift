@@ -50,6 +50,12 @@ public final class Environment: @unchecked Sendable {
         }
     }
 
+    /// Internal fast copy when built-ins are already present in `variables`.
+    init(copyingRootVariables variables: [String: Value]) {
+        self.parent = nil
+        self.variables = variables
+    }
+
     /// Gets or sets a variable in the environment.
     ///
     /// When getting a variable, this looks in the current environment first,
@@ -116,10 +122,15 @@ public enum Interpreter {
     /// - Returns: The rendered template output as a string
     /// - Throws: `RuntimeError` if an error occurs during interpretation
     public static func interpret(_ nodes: [Node], environment: Environment) throws -> String {
-        // Use the fast path with synchronous environment
-        let env = Environment(initial: environment.variables)
+        // Isolate caller-supplied environments from top-level template mutations.
+        let env = Environment(copyingRootVariables: environment.variables)
+        return try interpretOwned(nodes, env: env)
+    }
+
+    /// Fast path when the caller owns a freshly created root `Environment`.
+    static func interpretOwned(_ nodes: [Node], env: Environment) throws -> String {
         var buffer = ""
-        buffer.reserveCapacity(1024)
+        buffer.reserveCapacity(4096)
         try interpret(nodes, env: env, into: &buffer)
         return buffer
     }
@@ -587,7 +598,12 @@ public enum Interpreter {
                 guard case let .string(key) = propertyValue else {
                     throw JinjaError.runtime("Computed property key must be a string")
                 }
-                if case var .object(dict) = objectValue {
+                if case .namespace(var dict) = objectValue {
+                    dict[key] = value
+                    if case .identifier(let name) = objectExpr {
+                        env.setInChain(name: name, value: .namespace(dict))
+                    }
+                } else if case var .object(dict) = objectValue {
                     dict[key] = value
                     // Update the object in the environment
                     if case let .identifier(name) = objectExpr {
@@ -598,7 +614,12 @@ public enum Interpreter {
                 guard case let .identifier(propertyName) = propertyExpr else {
                     throw JinjaError.runtime("Property assignment requires identifier")
                 }
-                if case var .object(dict) = objectValue {
+                if case .namespace(var dict) = objectValue {
+                    dict[propertyName] = value
+                    if case .identifier(let name) = objectExpr {
+                        env.setInChain(name: name, value: .namespace(dict))
+                    }
+                } else if case var .object(dict) = objectValue {
                     dict[propertyName] = value
                     // Update the object in the environment
                     if case let .identifier(name) = objectExpr {
@@ -744,7 +765,7 @@ public enum Interpreter {
             }
             return arr[safeIndex]
 
-        case let (.object(obj), .string(key)):
+        case (.object(let obj), .string(let key)), (.namespace(let obj), .string(let key)):
             return obj[key] ?? .undefined
 
         case let (.string(str), .int(index)):

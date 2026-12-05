@@ -53,6 +53,8 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
     /// the turn is re-rendered as history, so the full prompt boundary can
     /// never extension-match; these boundaries can.
     let cachePrefixTokenCounts: [Int]
+    private let cacheStablePrefixTokenCounts: [Int]
+    private let cachePromptIntent: LMInput.CachePromptIntent
 
     var promptCacheSnapshot: [KVCache]?
     private let cacheInitParameters: GenerateParameters
@@ -120,6 +122,8 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         self.cacheCoordinator = cacheCoordinator
         self.promptTokenIds = promptTokenIds
         self.cachePrefixTokenCounts = input.cachePrefixTokenCounts
+        self.cacheStablePrefixTokenCounts = input.cacheStablePrefixTokenCounts
+        self.cachePromptIntent = input.cachePromptIntent
         self.cacheInitParameters = parameters
         self.randomKey = parameters.randomSeed.map { MLX.key($0) }
         self.mediaSalt = computeCacheSalt(for: input, parameters: parameters, model: model)
@@ -186,7 +190,7 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
                                 diskArrays, into: &self.cache, requirePromptBoundary: true) > 0
                     if restored {
                         MLX.eval(self.cache)
-                    } else if detail == .disk {
+                    } else if detail.isDiskTierEntry {
                         coordinator.reportDiskRestoreRejected(
                             tokens: promptTokenIds, boundary: matchedTokens,
                             mediaSalt: mediaSalt,
@@ -225,7 +229,7 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
                     // This path applies no recurrent companion state, so for
                     // a cache that has such layers the refusal may be this
                     // path's and not the entry's: said only when it has none.
-                    if detail == .disk, !cacheContainsPathDependentState(self.cache) {
+                    if detail.isDiskTierEntry, !cacheContainsPathDependentState(self.cache) {
                         coordinator.reportDiskRestoreRejected(
                             tokens: promptTokenIds, boundary: matchedTokens,
                             mediaSalt: mediaSalt,
@@ -401,36 +405,12 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
                 tMin: options.tMin, tMax: options.tMax)
             let processed = logits.asType(.float32) / temperature
 
-            // No-empty-response guard. Block-diffusion collapses terse prompts (e.g. boolq's
-            // "Respond with one of: yes, no.") to an all-EOS first canvas → empty output, even
-            // though the model answers correctly whenever it emits anything. On the FIRST canvas,
-            // forbid EOS at position 0 so at least one content token is produced; later canvases
-            // end normally, so a genuinely complete reply can still stop. (-1e9, not -inf, keeps
-            // entropy finite.)
-            //
-            // The write is IN PLACE, and that is load-bearing rather than accidental. `MLXArray` is
-            // a `final class`, so `var sampled = processed` binds a second reference to the same
-            // object and `sampled[0, 0, eos] = …` rewrites `processed` too (`_updateInternal` →
-            // `mlx_array_set`). The suppression therefore also reaches `selfConditioning =
-            // processed` below, and persists across denoising steps.
-            //
-            // That persistence is what makes the guard work. Building the mask out-of-place — e.g.
-            // `sampled = processed + bias` — leaves self-conditioning unmasked, the model re-asserts
-            // its EOS preference on the next step, and the canvas collapses again: MEASURED at
-            // boolq gen-nothink 70.0% (35/50, in place) versus 0.0% with 8/8 extraction failures
-            // (out of place). An earlier version of this comment claimed self-conditioning kept the
-            // UNMASKED logits; that was false, and making it true broke the guard.
-            var sampled = processed
-            if canvasesEmitted == 0 {
-                for eos in options.eosTokenIds {
-                    sampled[0, 0, eos] = MLXArray(Float(-1e9))
-                }
-            }
-
+            // Preserve the model's distribution, including EOS at the first
+            // position. The same unmasked logits self-condition the next step.
             let denoiserKey = nextRandomKey()
-            let denoiserCanvas = MLX.categorical(sampled, key: denoiserKey).asType(.int32)
-            let argmaxCanvas = argMax(sampled, axis: -1).asType(.int32)
-            let entropy = canvasTokenEntropy(processedLogits: sampled)
+            let denoiserCanvas = MLX.categorical(processed, key: denoiserKey).asType(.int32)
+            let argmaxCanvas = argMax(processed, axis: -1).asType(.int32)
+            let entropy = canvasTokenEntropy(processedLogits: processed)
             let acceptMask = entropyBoundAcceptMask(
                 tokenEntropy: entropy, entropyBound: options.entropyBound)
 
@@ -479,7 +459,8 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         generatedTokenIds: [Int],
         includeGeneratedBoundary: Bool
     ) {
-        guard let coordinator = cacheCoordinator,
+        guard cachePromptIntent != .auxiliary,
+            let coordinator = cacheCoordinator,
             !promptTokenIds.isEmpty,
             let promptCacheSnapshot
         else {
@@ -518,19 +499,22 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
         let diskStoreCache = makeDiskStoreCache(
             fromPromptBoundary: cacheSnapshot,
             parameters: cacheInitParameters)
+        let stableBoundarySet = Set(cacheStablePrefixTokenCounts)
         coordinator.storeAfterGeneration(
             promptTokens: promptTokenIds,
             perLayerData: perLayerData,
             ssmStates: nil,
             cache: diskStoreCache,
-            mediaSalt: mediaSalt)
+            mediaSalt: mediaSalt,
+            chainId: cacheInitParameters.cacheChainId,
+            isStableRoot: stableBoundarySet.contains(promptTokenIds.count))
 
         // History boundaries: store the conversation-stable prefixes so the
         // NEXT request (which re-renders this turn without the generation
         // suffix) can extension-hit. Rotating caches are only trimmable
         // before their window wraps; when trimming is unavailable the
         // boundary store is skipped gracefully.
-        for boundary in Set(cachePrefixTokenCounts).sorted()
+        for boundary in Set(cachePrefixTokenCounts).union(stableBoundarySet).sorted()
         where boundary > 0 && boundary < promptTokenIds.count {
             // Re-check per boundary rather than relying on the check above: each
             // boundary copies the *untrimmed* cache again, and the stores before it
@@ -550,12 +534,16 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
             let boundaryDiskCache = makeDiskStoreCache(
                 fromPromptBoundary: boundarySnapshot,
                 parameters: cacheInitParameters)
+            let isStable = stableBoundarySet.contains(boundary)
             coordinator.storeAfterGeneration(
                 promptTokens: boundaryTokens,
                 perLayerData: boundaryPerLayer,
                 ssmStates: nil,
                 cache: boundaryDiskCache,
-                mediaSalt: mediaSalt)
+                mediaSalt: mediaSalt,
+                chainId: cacheInitParameters.cacheChainId,
+                isStableRoot: isStable,
+                isResumeBoundary: !isStable)
         }
 
         reportStatsOnce()
@@ -596,6 +584,6 @@ public struct BlockDiffusionTokenIterator: TokenIteratorProtocol {
             wall,
             options.maxDenoisingSteps,
             options.entropyBound)
-        FileHandle.standardError.write(Data(line.utf8))
+        RuntimeDiagnostics.write(Data(line.utf8))
     }
 }

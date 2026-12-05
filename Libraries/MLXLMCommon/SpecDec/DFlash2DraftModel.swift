@@ -53,6 +53,7 @@ public struct DFlash2InnerConfig: Codable, Sendable {
     public let inputEmbeddingScale: Float
     public let outputMultiplier: Float
     public let finalLogitSoftcapping: Float?
+    public let selectorSoftcapMode: String
 
     enum CodingKeys: String, CodingKey {
         case blockSize = "block_size"
@@ -65,6 +66,7 @@ public struct DFlash2InnerConfig: Codable, Sendable {
         case inputEmbeddingScale = "input_embedding_scale"
         case outputMultiplier = "output_multiplier"
         case finalLogitSoftcapping = "final_logit_softcapping"
+        case selectorSoftcapMode = "selector_softcap_mode"
     }
 
     public init(from decoder: Decoder) throws {
@@ -81,6 +83,8 @@ public struct DFlash2InnerConfig: Codable, Sendable {
         self.outputMultiplier = try c.decodeIfPresent(Float.self, forKey: .outputMultiplier) ?? 1.0
         self.finalLogitSoftcapping = try c.decodeIfPresent(
             Float.self, forKey: .finalLogitSoftcapping)
+        self.selectorSoftcapMode =
+            try c.decodeIfPresent(String.self, forKey: .selectorSoftcapMode) ?? "before_correction"
     }
 }
 
@@ -115,13 +119,16 @@ public struct DFlash2Configuration: Sendable {
     public let markovRank: Int
     /// DSpark checkpoints draft from EVERY block row, the anchor row emitting draft 0 (DFlash drops the anchor row).
     /// Their declared `block_size` counts drafts; `blockSize` here is normalized to the verify width (+1). Reading the
-    /// wrong mapping is a silent 0 %-acceptance drafter, not an error (mlx-serve `anchor_row_drafts`).
+    /// wrong mapping is a silent 0 %-acceptance drafter, not an error.
     public let anchorRowDrafts: Bool
     /// GPT-J interleaved rope (`rope_is_neox_style: false`). DFlash sidecars and MiniCPM-V 4.7's DSpark are neox.
     public let ropeTraditional: Bool
     /// The trained confidence head (per-position draft confidence). Loaded so the checkpoint binds; the verify width
     /// is chosen by the width chooser, so it is not consulted.
     public let hasConfidenceHead: Bool
+    /// Layers trained WITHOUT rotary position (`no_rope_layers`, e.g. the Ripple-65B drafter's full-attention layer 4).
+    /// The upstream drafter rotates every layer; rotating a NoPE layer silently degrades its proposals.
+    public let noRopeLayers: Set<Int>
 
     public var blockSize: Int { dflash.blockSize }
     public var maskTokenId: Int { dflash.maskTokenId }
@@ -198,7 +205,7 @@ public struct DFlash2Configuration: Sendable {
         {
             inner = inner.replacingBlockSize(top)
         }
-        // DSpark splits its contract between the root and `dflash_config` (mlx-serve reads both, nested first).
+        // DSpark splits its contract between the root and `dflash_config` (both are read, nested first).
         let dflashObject = dflashRaw as? [String: Any] ?? [:]
         func any(_ key: String) -> Any? { dflashObject[key] ?? root[key] }
         let markovRank = (any("markov_rank") as? Int) ?? 0
@@ -222,6 +229,12 @@ public struct DFlash2Configuration: Sendable {
         }
         self.ropeTraditional = (any("rope_is_neox_style") as? Bool).map { !$0 } ?? false
         self.hasConfidenceHead = (any("enable_confidence_head") as? Bool) ?? false
+        let noRope = (root["no_rope_layers"] as? [Any] ?? []).compactMap { ($0 as? NSNumber)?.intValue }
+        let layerCount = self.numHiddenLayers
+        guard noRope.allSatisfy({ $0 >= 0 && $0 < layerCount }) else {
+            throw DFlash2LoadError.targetMismatch("no_rope_layers names a layer outside the drafter")
+        }
+        self.noRopeLayers = Set(noRope)
         self.dflash = inner
     }
 }
@@ -240,6 +253,7 @@ extension DFlash2InnerConfig {
             "selector_top_k": selectorTopK,
             "input_embedding_scale": inputEmbeddingScale,
             "output_multiplier": outputMultiplier,
+            "selector_softcap_mode": selectorSoftcapMode,
         ]
         if let finalLogitSoftcapping {
             dict["final_logit_softcapping"] = finalLogitSoftcapping
@@ -321,7 +335,7 @@ final class GroupedDynamicCausalConv: Module {
         if convTraceEnabled {
             let line = "[DFlash2Conv] hidden=\(hidden.shape) dynamic=\(dynamic.shape)"
                 + " base=\(base.shape) groupSize=\(groupSize)\n"
-            FileHandle.standardError.write(Data(line.utf8))
+            RuntimeDiagnostics.write(Data(line.utf8))
         }
         // A degraded upstream result (an MLX error inside an earlier op
         // collapses to a 0-dim husk, #123) must flow OUT of the drafter
@@ -329,6 +343,11 @@ final class GroupedDynamicCausalConv: Module {
         // precondition took the whole host down (observed live
         // 2026-08-20).
         guard hidden.ndim == 3, dynamic.ndim >= 3 else { return hidden }
+        if let fused = DFlash2Kernels.groupedDynamicConvolveK2(
+            hidden: hidden, dynamic: dynamic, base: base, groupSize: groupSize)
+        {
+            return fused
+        }
         let batch = hidden.dim(0)
         let length = hidden.dim(1)
         let hiddenSize = hidden.dim(2)
@@ -384,6 +403,8 @@ final class DFlash2Attention: Module {
     let isSliding: Bool
     let slidingWindow: Int?
     let isCausal: Bool
+    /// False for a `no_rope_layers` layer: positions come only from the mask.
+    let usesRope: Bool
 
     @ModuleInfo(key: "q_proj") var wq: Linear
     @ModuleInfo(key: "k_proj") var wk: Linear
@@ -401,6 +422,7 @@ final class DFlash2Attention: Module {
         self.isSliding = config.layerTypes[layerIndex] == "sliding_attention"
         self.slidingWindow = self.isSliding ? config.slidingWindow : nil
         self.isCausal = config.isCausal ?? self.isSliding
+        self.usesRope = !config.noRopeLayers.contains(layerIndex)
 
         self._wq.wrappedValue = Linear(dim, numHeads * headDim, bias: false)
         self._wk.wrappedValue = Linear(dim, numKVHeads * headDim, bias: false)
@@ -438,18 +460,45 @@ final class DFlash2Attention: Module {
         var queries = wq(x).reshaped(b, l, numHeads, headDim)
         queries = qNorm(queries).transposed(0, 2, 1, 3)
 
-        var ctxKeys = wk(xCtx).reshaped(b, s, numKVHeads, headDim)
-        ctxKeys = kNorm(ctxKeys).transposed(0, 2, 1, 3)
-        let ctxValues = wv(xCtx).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        var ctxKeys: MLXArray
+        let ctxValues: MLXArray
+        var propKeys: MLXArray
+        let propValues: MLXArray
+        if s > 0 {
+            let kvInput = concatenated([xCtx, x], axis: 1)
+            let rawK: MLXArray
+            let rawV: MLXArray
+            if let (fk, fv) = LaneQMM.fusedDual(kvInput, first: wk, second: wv) {
+                rawK = fk
+                rawV = fv
+            } else {
+                rawK = wk(kvInput)
+                rawV = wv(kvInput)
+            }
+            let allKeys = kNorm(rawK.reshaped(b, s + l, numKVHeads, headDim))
+                .transposed(0, 2, 1, 3)
+            let allValues = rawV.reshaped(b, s + l, numKVHeads, headDim)
+                .transposed(0, 2, 1, 3)
+            ctxKeys = allKeys[0..., 0..., ..<s, 0...]
+            propKeys = allKeys[0..., 0..., s..., 0...]
+            ctxValues = allValues[0..., 0..., ..<s, 0...]
+            propValues = allValues[0..., 0..., s..., 0...]
+        } else {
+            ctxKeys = wk(xCtx).reshaped(b, s, numKVHeads, headDim)
+            ctxKeys = kNorm(ctxKeys).transposed(0, 2, 1, 3)
+            ctxValues = wv(xCtx).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
 
-        var propKeys = wk(x).reshaped(b, l, numKVHeads, headDim)
-        propKeys = kNorm(propKeys).transposed(0, 2, 1, 3)
-        let propValues = wv(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+            propKeys = wk(x).reshaped(b, l, numKVHeads, headDim)
+            propKeys = kNorm(propKeys).transposed(0, 2, 1, 3)
+            propValues = wv(x).reshaped(b, l, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        }
 
         let offset = cache.offset
-        queries = rope(queries, offset: offset + s)
-        ctxKeys = rope(ctxKeys, offset: offset)
-        propKeys = rope(propKeys, offset: offset + s)
+        if usesRope {
+            queries = rope(queries, offset: offset + s)
+            ctxKeys = rope(ctxKeys, offset: offset)
+            propKeys = rope(propKeys, offset: offset + s)
+        }
 
         var (keys, values) = cache.update(keys: ctxKeys, values: ctxValues)
         // A wrapped ring buffer comes back in rotation order, which would
@@ -487,7 +536,7 @@ final class DFlash2Attention: Module {
     static func mask(
         queryLength l: Int, contextLength ctxLen: Int, isCausal: Bool, slidingWindow: Int?
     ) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        if slidingWindow == nil && !isCausal {
+        if !isCausal && (slidingWindow == nil || (ctxLen + l) <= slidingWindow!) {
             return .none
         }
         let query = (MLXArray(Int32(ctxLen)) + MLXArray(0 ..< Int32(l))).reshaped(l, 1)
@@ -619,7 +668,10 @@ final class DFlash2MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        down(silu(gate(x)) * up(x))
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gate, up: up) {
+            return down(fused)
+        }
+        return down(silu(gate(x)) * up(x))
     }
 }
 
@@ -651,6 +703,7 @@ public struct DFlash2Proposal {
 /// single LM-head projection that produced the logits.
 final class DFlash2CandidateSelector: Module {
     let topK: Int
+    let postSoftcap: Float?
 
     @ModuleInfo(key: "predecessor_codebook") var predecessorCodebook: Embedding
     @ModuleInfo(key: "successor_codebook") var successorCodebook: Embedding
@@ -658,6 +711,9 @@ final class DFlash2CandidateSelector: Module {
 
     init(_ config: DFlash2Configuration) {
         self.topK = config.dflash.selectorTopK
+        self.postSoftcap =
+            (config.dflash.selectorSoftcapMode == "after_correction")
+            ? config.dflash.finalLogitSoftcapping : nil
         self._predecessorCodebook.wrappedValue = Embedding(
             embeddingCount: config.vocabSize, dimensions: config.dflash.selectorRank)
         self._successorCodebook.wrappedValue = Embedding(
@@ -675,15 +731,111 @@ final class DFlash2CandidateSelector: Module {
     ///   - temperature: `0` traces the argmax path; `> 0` samples each
     ///     step from the candidate scores and returns the q distribution.
     func select(
-        hidden: MLXArray, logits: MLXArray, anchorIds: MLXArray, temperature: Float
+        hidden: MLXArray, logits: MLXArray, anchorIds: MLXArray, temperature: Float,
+        activeVocabSplit: (prefixCount: Int, suffixStart: Int)? = nil
     ) -> DFlash2Proposal {
         let vocab = logits.dim(-1)
         let length = hidden.dim(1)
-        // argPartition places the K largest in the trailing K slots.
-        let candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
-            .ellipsis, (vocab - topK)...]
-        let unary = takeAlong(logits, candidates, axis: -1)
+        var candidates: MLXArray
+        let unary: MLXArray
+        if let fastTopK = DFlash2Kernels.topK(logits: logits, topK: topK) {
+            unary = fastTopK.unary
+            candidates = fastTopK.candidates
+        } else {
+            // argPartition places the K largest in the trailing K slots.
+            candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
+                .ellipsis, (vocab - topK)...]
+            unary = takeAlong(logits, candidates, axis: -1)
+        }
+        if let split = activeVocabSplit {
+            let prefix = Int32(split.prefixCount)
+            let gap = Int32(split.suffixStart - split.prefixCount)
+            let c32 = candidates.asType(.int32)
+            candidates = MLX.where(c32 .>= prefix, c32 + gap, c32)
+        }
         let projected = hiddenProjection(hidden)
+        let denseCodebooks =
+            type(of: predecessorCodebook) == Embedding.self
+            && type(of: successorCodebook) == Embedding.self
+        let q4Codebooks: (QuantizedEmbedding, MLXArray, QuantizedEmbedding, MLXArray)? = {
+            guard let pq = predecessorCodebook as? QuantizedEmbedding,
+                let sq = successorCodebook as? QuantizedEmbedding,
+                pq.bits == 4, pq.groupSize == 64, pq.mode == .affine,
+                sq.bits == 4, sq.groupSize == 64, sq.mode == .affine,
+                let pb = pq.biases, let sb = sq.biases
+            else { return nil }
+            return (pq, pb, sq, sb)
+        }()
+        let capValue = postSoftcap ?? 0
+
+        if temperature <= 0 {
+            if denseCodebooks,
+                let fastPath = DFlash2Kernels.markovSelectGreedy(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: predecessorCodebook.weight,
+                    succWeight: successorCodebook.weight,
+                    anchorIds: anchorIds,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fastPath,
+                    candidates: candidates,
+                    probabilities: nil)
+            }
+            if let (pq, pb, sq, sb) = q4Codebooks,
+                let fastPath = DFlash2Kernels.markovSelectGreedyQ4(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: pq.weight, predScales: pq.scales, predBiases: pb,
+                    succWeight: sq.weight, succScales: sq.scales, succBiases: sb,
+                    anchorIds: anchorIds,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fastPath,
+                    candidates: candidates,
+                    probabilities: nil)
+            }
+        } else {
+            let uniforms = MLXRandom.uniform(low: 0, high: 1, [length])
+            if denseCodebooks,
+                let fast = DFlash2Kernels.markovSelectSampled(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: predecessorCodebook.weight,
+                    succWeight: successorCodebook.weight,
+                    anchorIds: anchorIds,
+                    uniforms: uniforms,
+                    temperature: temperature,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fast.tokens,
+                    candidates: candidates,
+                    probabilities: fast.probabilities)
+            }
+            if let (pq, pb, sq, sb) = q4Codebooks,
+                let fast = DFlash2Kernels.markovSelectSampledQ4(
+                    unary: unary,
+                    candidates: candidates,
+                    hiddenProj: projected,
+                    predWeight: pq.weight, predScales: pq.scales, predBiases: pb,
+                    succWeight: sq.weight, succScales: sq.scales, succBiases: sb,
+                    anchorIds: anchorIds,
+                    uniforms: uniforms,
+                    temperature: temperature,
+                    cap: capValue)
+            {
+                return DFlash2Proposal(
+                    tokens: fast.tokens,
+                    candidates: candidates,
+                    probabilities: fast.probabilities)
+            }
+        }
 
         var predecessor = anchorIds
         var path: [MLXArray] = []
@@ -691,11 +843,28 @@ final class DFlash2CandidateSelector: Module {
         path.reserveCapacity(length)
 
         for position in 0 ..< length {
-            let prev = predecessorCodebook(predecessor).expandedDimensions(axis: 1)
-            let h = projected[0..., position, 0...].expandedDimensions(axis: 1)
-            let succ = successorCodebook(candidates[0..., position, 0...])
-            let edges = (prev * h * succ).sum(axis: -1)
-            let scores = unary[0..., position, 0...] + edges
+            var scores: MLXArray
+            if denseCodebooks,
+                let fastScores = DFlash2Kernels.markovStepScores(
+                    unaryRow: unary[0..., position, 0...],
+                    candRow: candidates[0..., position, 0...],
+                    hRow: projected[0..., position, 0...],
+                    predWeight: predecessorCodebook.weight,
+                    succWeight: successorCodebook.weight,
+                    predId: predecessor,
+                    cap: capValue)
+            {
+                scores = fastScores
+            } else {
+                let prev = predecessorCodebook(predecessor).expandedDimensions(axis: 1)
+                let h = projected[0..., position, 0...].expandedDimensions(axis: 1)
+                let succ = successorCodebook(candidates[0..., position, 0...])
+                let edges = (prev * h * succ).sum(axis: -1)
+                scores = unary[0..., position, 0...] + edges
+                if let cap = postSoftcap, cap > 0 {
+                    scores = tanh(scores / cap) * cap
+                }
+            }
 
             let selected: MLXArray
             if temperature > 0 {
@@ -725,12 +894,28 @@ extension DFlash2CandidateSelector {
     /// depth-(d+1) candidate j — as one batched matmul, so the host tree search reads a few KB
     /// instead of tracing one path on the GPU. Same edge formula as `select`:
     /// `edge(prev, cand) = Σ_r predecessor[prev]_r · hidden_r · successor[cand]_r` (float32 here).
-    func lattice(hidden: MLXArray, logits: MLXArray, anchorIds: MLXArray) -> DFlash2LatticeArrays {
+    func lattice(
+        hidden: MLXArray, logits: MLXArray, anchorIds: MLXArray,
+        activeVocabSplit: (prefixCount: Int, suffixStart: Int)? = nil
+    ) -> DFlash2LatticeArrays {
         let vocab = logits.dim(-1)
         let length = hidden.dim(1)
-        let candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
-            .ellipsis, (vocab - topK)...]  // [1, L, K]
-        let unary = takeAlong(logits, candidates, axis: -1).asType(.float32)
+        var candidates: MLXArray
+        let unary: MLXArray
+        if let fastTopK = DFlash2Kernels.topK(logits: logits, topK: topK) {
+            unary = fastTopK.unary
+            candidates = fastTopK.candidates
+        } else {
+            candidates = argPartition(logits, kth: vocab - topK, axis: -1)[
+                .ellipsis, (vocab - topK)...]  // [1, L, K]
+            unary = takeAlong(logits, candidates, axis: -1).asType(.float32)
+        }
+        if let split = activeVocabSplit {
+            let prefix = Int32(split.prefixCount)
+            let gap = Int32(split.suffixStart - split.prefixCount)
+            let c32 = candidates.asType(.int32)
+            candidates = MLX.where(c32 .>= prefix, c32 + gap, c32)
+        }
         let projected = hiddenProjection(hidden).asType(.float32)  // [1, L, R]
         let successor = successorCodebook(candidates).asType(.float32)  // [1, L, K, R]
         let anchor = predecessorCodebook(anchorIds).asType(.float32)  // [1, R]
@@ -833,10 +1018,16 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
 
     /// Fresh per-generation drafter cache — one entry per layer, sliding
     /// where the layer is.
-    public func makeCache() -> [KVCache] {
+    ///
+    /// - Parameter contextWindow: bounds a full-attention drafter layer to this many context positions
+    ///   (``DFlash2DraftContextWindowPolicy``). Nil keeps its whole history.
+    public func makeCache(contextWindow: Int? = nil) -> [KVCache] {
         config.layerTypes.map { type in
             if type == "sliding_attention", let window = config.slidingWindow {
                 return RotatingKVCache(maxSize: window - 1, keep: 0)
+            }
+            if let contextWindow {
+                return RotatingKVCache(maxSize: contextWindow - 1, keep: 0)
             }
             return KVCacheSimple()
         }
@@ -878,13 +1069,13 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
 
     /// Project drafter hidden states through the target's LM head.
     public func computeLogits(
-        _ hidden: MLXArray, embedder: any TokenEmbedderModel
+        _ hidden: MLXArray, embedder: any TokenEmbedderModel, applySoftcap: Bool = true
     ) -> MLXArray {
         var logits = embedder.projectToLogits(hidden)
         if config.dflash.outputMultiplier != 1.0 {
             logits = logits * config.dflash.outputMultiplier
         }
-        if let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
+        if applySoftcap, let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
             logits = tanh(logits / cap) * cap
         }
         return logits
@@ -964,16 +1155,37 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         inputs: MLXArray,
         targetHidden: MLXArray,
         cache: [KVCache],
-        embedder: any TokenEmbedderModel
+        embedder: any TokenEmbedderModel,
+        useActiveVocabSubset: Bool = false
     ) -> DFlash2LatticeArrays? {
         guard let candidateSelector else { return nil }
         let hidden = hiddenStates(
             inputs: inputs, targetHidden: targetHidden, cache: cache,
             embedder: embedder, logitsStart: 1)
         guard hidden.ndim == 3 else { return nil }
-        let logits = computeLogits(hidden, embedder: embedder)
+        let applySoftcap = config.dflash.selectorSoftcapMode != "after_correction"
+        var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
+        var logits: MLXArray
+        if useActiveVocabSubset,
+            let split = embedder.draftActiveVocabSplit,
+            let subset = embedder.projectToDraftSubsetLogits(
+                hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
+        {
+            logits = subset
+            if config.dflash.outputMultiplier != 1.0 {
+                logits = logits * config.dflash.outputMultiplier
+            }
+            if applySoftcap, let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
+                logits = tanh(logits / cap) * cap
+            }
+            activeSplit = split
+        } else {
+            logits = computeLogits(
+                hidden, embedder: embedder, applySoftcap: applySoftcap)
+        }
         return candidateSelector.lattice(
-            hidden: hidden, logits: logits, anchorIds: inputs[0..., 0])
+            hidden: hidden, logits: logits, anchorIds: inputs[0..., 0],
+            activeVocabSplit: activeSplit)
     }
 
     /// One drafting round: backbone forward, LM head, candidate-path trace.
@@ -983,12 +1195,14 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         cache: [KVCache],
         embedder: any TokenEmbedderModel,
         temperature: Float,
-        logitsStart: Int = 1
+        logitsStart: Int = 1,
+        useActiveVocabSubset: Bool = false
     ) -> DFlash2Proposal {
         if let markovHead {
             return proposeDSpark(
                 inputs: inputs, targetHidden: targetHidden, cache: cache, embedder: embedder,
-                temperature: temperature, markovHead: markovHead)
+                temperature: temperature, markovHead: markovHead,
+                useActiveVocabSubset: useActiveVocabSubset)
         }
         let hidden = hiddenStates(
             inputs: inputs, targetHidden: targetHidden, cache: cache,
@@ -1000,13 +1214,33 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
             return DFlash2Proposal(
                 tokens: hidden, candidates: hidden, probabilities: nil)
         }
-        let logits = computeLogits(hidden, embedder: embedder)
+        let applySoftcap = config.dflash.selectorSoftcapMode != "after_correction"
+        var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
+        var logits: MLXArray
+        if useActiveVocabSubset,
+            let split = embedder.draftActiveVocabSplit,
+            let subset = embedder.projectToDraftSubsetLogits(
+                hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
+        {
+            logits = subset
+            if config.dflash.outputMultiplier != 1.0 {
+                logits = logits * config.dflash.outputMultiplier
+            }
+            if applySoftcap, let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
+                logits = tanh(logits / cap) * cap
+            }
+            activeSplit = split
+        } else {
+            logits = computeLogits(
+                hidden, embedder: embedder,
+                applySoftcap: applySoftcap)
+        }
         guard let candidateSelector else {
             return DFlash2Proposal(tokens: hidden, candidates: hidden, probabilities: nil)
         }
         return candidateSelector.select(
             hidden: hidden, logits: logits, anchorIds: inputs[0..., 0],
-            temperature: temperature)
+            temperature: temperature, activeVocabSplit: activeSplit)
     }
 
     /// DSpark round. `inputs` is the lane's `[anchor, mask × (bs − 1)]` block for verify width `bs`; DSpark drafts
@@ -1016,7 +1250,8 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
     /// the previous step's lazy argmax / sample, one evaluation for the whole block instead of a host sync per draft.
     private func proposeDSpark(
         inputs: MLXArray, targetHidden: MLXArray, cache: [KVCache],
-        embedder: any TokenEmbedderModel, temperature: Float, markovHead: DSparkMarkovHead
+        embedder: any TokenEmbedderModel, temperature: Float, markovHead: DSparkMarkovHead,
+        useActiveVocabSubset: Bool = false
     ) -> DFlash2Proposal {
         let draftCount = inputs.dim(1) - 1
         guard draftCount > 0 else {
@@ -1028,29 +1263,64 @@ public final class DFlash2DraftModel: Module, @unchecked Sendable {
         guard hidden.ndim == 3 else {
             return DFlash2Proposal(tokens: hidden, candidates: hidden, probabilities: nil)
         }
-        let logits = computeLogits(hidden, embedder: embedder)  // [1, draftCount, vocab]
+        var activeSplit: (prefixCount: Int, suffixStart: Int)? = nil
+        var logits: MLXArray
+        if useActiveVocabSubset,
+            let split = embedder.draftActiveVocabSplit,
+            markovHead.supportsActiveVocabSlice(prefixCount: split.prefixCount, suffixStart: split.suffixStart),
+            let subset = embedder.projectToDraftSubsetLogits(
+                hidden, prefixCount: split.prefixCount, suffixStart: split.suffixStart)
+        {
+            logits = subset
+            if config.dflash.outputMultiplier != 1.0 {
+                logits = logits * config.dflash.outputMultiplier
+            }
+            if let cap = config.dflash.finalLogitSoftcapping, cap > 0 {
+                logits = tanh(logits / cap) * cap
+            }
+            activeSplit = split
+        } else {
+            logits = computeLogits(hidden, embedder: embedder)  // [1, draftCount, vocab]
+        }
         var previous = inputs[0..., 0]  // [1] the anchor
         var tokens: [MLXArray] = []
         var candidateRows: [MLXArray] = []
         var probabilityRows: [MLXArray] = []
         tokens.reserveCapacity(draftCount)
         let topK = Swift.min(DSparkMarkovHead.sampledCandidates, logits.dim(-1))
+        let splitPrefix = activeSplit.map { Int32($0.prefixCount) }
+        let splitGap = activeSplit.map { Int32($0.suffixStart - $0.prefixCount) }
         for step in 0 ..< draftCount {
-            let scores = logits[0..., step, 0...] + markovHead.bias(previous: previous)  // [1, vocab]
+            let bias = activeSplit.map {
+                markovHead.bias(previous: previous, prefixCount: $0.prefixCount, suffixStart: $0.suffixStart)
+            } ?? markovHead.bias(previous: previous)
+            let scores = logits[0..., step, 0...] + bias  // [1, vocab or activeVocab]
             if temperature > 0 {
                 // Sample from the top-K restriction so q is exactly zero outside `candidates`, which is what the
                 // sampled accept test (and its residual) assumes, as with the DFlash 2 selector.
                 let vocab = scores.dim(-1)
-                let candidates = argPartition(scores, kth: vocab - topK, axis: -1)[0..., (vocab - topK)...]
+                let rawCandidates = argPartition(scores, kth: vocab - topK, axis: -1)[0..., (vocab - topK)...]
                 let q = DFlash2Sampling.probabilities(
-                    takeAlong(scores, candidates, axis: -1).expandedDimensions(axis: 1),
+                    takeAlong(scores, rawCandidates, axis: -1).expandedDimensions(axis: 1),
                     temperature: temperature)[0..., 0, 0...]
                 let chosen = DFlash2Sampling.sample(probabilities: q)
+                let candidates: MLXArray
+                if let prefix = splitPrefix, let gap = splitGap {
+                    let c32 = rawCandidates.asType(.int32)
+                    candidates = MLX.where(c32 .>= prefix, c32 + gap, c32)
+                } else {
+                    candidates = rawCandidates
+                }
                 previous = takeAlong(candidates, chosen.expandedDimensions(axis: -1), axis: -1)[0..., 0]
                 candidateRows.append(candidates)
                 probabilityRows.append(q)
             } else {
-                previous = argMax(scores, axis: -1)
+                var best = argMax(scores, axis: -1)
+                if let prefix = splitPrefix, let gap = splitGap {
+                    let b32 = best.asType(.int32)
+                    best = MLX.where(b32 .>= prefix, b32 + gap, b32)
+                }
+                previous = best
                 candidateRows.append(previous.expandedDimensions(axis: -1))
             }
             tokens.append(previous)
@@ -1081,6 +1351,33 @@ final class DSparkMarkovHead: Module {
     /// `previous`: `[B]` token ids → `[B, vocab]` bias.
     func bias(previous: MLXArray) -> MLXArray {
         w2(w1(previous))
+    }
+
+    func supportsActiveVocabSlice(prefixCount: Int, suffixStart: Int) -> Bool {
+        guard w2.bias == nil else { return false }
+        let vocab = w2.weight.dim(0)
+        return prefixCount > 0 && suffixStart > prefixCount && suffixStart < vocab
+            && (w2 as? LaneQuantizedLinear)?.laneTiled != true
+    }
+
+    /// Zero-copy active-vocabulary slice of `markov_w2(markov_w1[previous])`.
+    func bias(previous: MLXArray, prefixCount: Int, suffixStart: Int) -> MLXArray {
+        let emb = w1(previous)
+        let vocab = w2.weight.dim(0)
+        if let q = w2 as? QuantizedLinear {
+            let p = quantizedMM(
+                emb, q.weight[0 ..< prefixCount],
+                scales: q.scales[0 ..< prefixCount], biases: q.biases?[0 ..< prefixCount],
+                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+            let s = quantizedMM(
+                emb, q.weight[suffixStart ..< vocab],
+                scales: q.scales[suffixStart ..< vocab], biases: q.biases?[suffixStart ..< vocab],
+                transpose: true, groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+            return concatenated([p, s], axis: -1)
+        }
+        let p = matmul(emb, w2.weight[0 ..< prefixCount].transposed())
+        let s = matmul(emb, w2.weight[suffixStart ..< vocab].transposed())
+        return concatenated([p, s], axis: -1)
     }
 }
 

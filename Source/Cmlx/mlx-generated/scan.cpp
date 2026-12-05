@@ -325,14 +325,16 @@ struct BitwiseXor {
 struct LeftShift {
   template <typename T>
   T operator()(T x, T y) thread {
-    return x << y;
+    auto valid = y >= 0 && y < static_cast<T>(sizeof(T) * 8);
+    return valid ? x << y : T(0);
   };
 };
 
 struct RightShift {
   template <typename T>
   T operator()(T x, T y) thread {
-    return x >> y;
+    auto valid = y >= 0 && y < static_cast<T>(sizeof(T) * 8);
+    return valid ? x >> y : (x < 0) ? T(-1) : T(0);
   };
 };
 
@@ -345,7 +347,42 @@ struct ArcTan2 {
 
 struct DivMod {
   template <typename T>
-  metal::array<T, 2> operator()(T x, T y) thread {
+  metal::enable_if_t<metal::is_integral_v<T>, metal::array<T, 2>>
+  operator()(T x, T y) thread {
+    return {FloorDivide{}(x, y), Remainder{}(x, y)};
+  };
+  // As NumPy's divmod: fmod gives the exact remainder, and the quotient is
+  // (x - r) / y rounded to an integer. The floor of x / y is not exact: x / y
+  // in the type of x can round up to the next integer (1 / 0.1f gives 10).
+  // half and bfloat16 are computed in float.
+  template <typename T>
+  metal::enable_if_t<!metal::is_integral_v<T>, metal::array<T, 2>>
+  operator()(T x, T y) thread {
+    float a = static_cast<float>(x);
+    float b = static_cast<float>(y);
+    float r = metal::precise::fmod(a, b);
+    if (b == 0) {
+      return {static_cast<T>(a / b), static_cast<T>(r)};
+    }
+    float q = (a - r) / b;
+    if (r != 0) {
+      if ((r < 0) != (b < 0)) {
+        r += b;
+        q -= 1;
+      }
+    } else {
+      r = metal::copysign(0.0f, b);
+    }
+    float fq = metal::floor(q);
+    if (q - fq > 0.5f) {
+      fq += 1;
+    }
+    if (q == 0) {
+      fq = metal::copysign(0.0f, a / b);
+    }
+    return {static_cast<T>(fq), static_cast<T>(r)};
+  };
+  metal::array<complex64_t, 2> operator()(complex64_t x, complex64_t y) thread {
     return {FloorDivide{}(x, y), Remainder{}(x, y)};
   };
 };
@@ -554,8 +591,8 @@ template <typename T, typename U, int N_READS, bool reverse>
 inline void load_safe(
     U values[N_READS],
     const device T* input,
-    int start,
-    int total,
+    size_t start,
+    size_t total,
     U init) {
   if (reverse) {
     for (int i = 0; i < N_READS; i++) {
@@ -583,7 +620,8 @@ inline void write_unsafe(U values[N_READS], device U* out) {
 }
 
 template <typename U, int N_READS, bool reverse>
-inline void write_safe(U values[N_READS], device U* out, int start, int total) {
+inline void
+write_safe(U values[N_READS], device U* out, size_t start, size_t total) {
   if (reverse) {
     for (int i = 0; i < N_READS; i++) {
       if (start + N_READS - i - 1 < total) {
@@ -699,6 +737,10 @@ template <
       values[i] = op(values[i], prev_thread);
     }
 
+    // Write the block's first value here, so the scan can work in place.
+    uint block_start = r * lsize.x * N_READS;
+    uint block_end = min(block_start + lsize.x * N_READS, uint(axis_size));
+
     // Write the values
     if (reverse) {
       if (inclusive) {
@@ -710,10 +752,10 @@ template <
               values, out + axis_size - offset - N_READS, offset, axis_size);
         }
       } else {
-        if (lid.x == 0 && offset == 0) {
-          out[axis_size - 1] = Op::init;
+        if (lid.x == 0) {
+          out[axis_size - 1 - block_start] = prefix;
         }
-        if ((offset + N_READS + 1) < axis_size) {
+        if ((offset + N_READS) < block_end) {
           write_unsafe<U, N_READS, reverse>(
               values, out + axis_size - offset - 1 - N_READS);
         } else {
@@ -721,7 +763,7 @@ template <
               values,
               out + axis_size - offset - 1 - N_READS,
               offset + 1,
-              axis_size);
+              block_end);
         }
       }
     } else {
@@ -733,14 +775,14 @@ template <
               values, out + offset, offset, axis_size);
         }
       } else {
-        if (lid.x == 0 && offset == 0) {
-          out[0] = Op::init;
+        if (lid.x == 0) {
+          out[block_start] = prefix;
         }
-        if ((offset + N_READS + 1) < axis_size) {
+        if ((offset + N_READS) < block_end) {
           write_unsafe<U, N_READS, reverse>(values, out + offset + 1);
         } else {
           write_safe<U, N_READS, reverse>(
-              values, out + offset + 1, offset + 1, axis_size);
+              values, out + offset + 1, offset + 1, block_end);
         }
       }
     }
@@ -766,8 +808,9 @@ template <
     const device T* in [[buffer(0)]],
     device U* out [[buffer(1)]],
     const constant size_t& axis_size [[buffer(2)]],
-    const constant size_t& stride [[buffer(3)]],
-    const constant size_t& stride_blocks [[buffer(4)]],
+    const constant int64_t& stride [[buffer(3)]],
+    const constant int64_t& stride_blocks [[buffer(4)]],
+    const constant int64_t& data_size [[buffer(5)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 gsize [[threadgroups_per_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
@@ -789,15 +832,17 @@ template <
   }
 
   // Compute offsets
-  size_t full_gid = gid.y + gsize.y * size_t(gid.z);
-  size_t offset = full_gid / stride_blocks * axis_size * stride;
-  size_t global_index_x = full_gid % stride_blocks * BN;
+  int64_t full_gid = gid.y + int64_t(gsize.y) * gid.z;
+  int64_t offset = full_gid / stride_blocks * axis_size * stride;
+  int64_t global_index_x = full_gid % stride_blocks * BN;
   uint read_offset_y = (lid.x * N_READS) / BN;
   uint read_offset_x = (lid.x * N_READS) % BN;
   uint scan_offset_y = simd_lane_id;
   uint scan_offset_x = simd_group_id * n_scans;
 
-  uint stride_limit = stride - global_index_x;
+  int64_t stride_limit =
+      min(stride - global_index_x, data_size - offset - global_index_x);
+
   in += offset + global_index_x + read_offset_x;
   out += offset + global_index_x + read_offset_x;
   threadgroup U* read_into =
@@ -840,7 +885,12 @@ template <
     for (int i = 0; i < n_scans; i++) {
       values[i] = op.simd_scan(values[i]);
       values[i] = op(values[i], prefix[i]);
-      prefix[i] = simd_shuffle(values[i], simd_size - 1);
+      U total = simd_shuffle(values[i], simd_size - 1);
+      if (!inclusive) {
+        // Shift by one row in registers, so the scan can work in place.
+        values[i] = simd_shuffle_and_fill_up(values[i], prefix[i], 1);
+      }
+      prefix[i] = total;
     }
 
     // Write to SM
@@ -850,28 +900,6 @@ template <
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Write to device memory
-    if (!inclusive) {
-      if (check_index_y == 0) {
-        if ((read_offset_x + N_READS) < stride_limit) {
-          for (int i = 0; i < N_READS; i++) {
-            out[index_y * stride + i] = Op::init;
-          }
-        } else {
-          for (int i = 0; i < N_READS; i++) {
-            if ((read_offset_x + i) < stride_limit) {
-              out[index_y * stride + i] = Op::init;
-            }
-          }
-        }
-      }
-      if (reverse) {
-        index_y -= 1;
-        check_index_y += 1;
-      } else {
-        index_y += 1;
-        check_index_y += 1;
-      }
-    }
     if (check_index_y < axis_size && (read_offset_x + N_READS) < stride_limit) {
       for (int i = 0; i < N_READS; i++) {
         out[index_y * stride + i] = read_into[i];

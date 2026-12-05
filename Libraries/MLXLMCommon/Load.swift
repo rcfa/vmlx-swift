@@ -219,6 +219,78 @@ func indexedShardFileNames(at modelDirectory: URL) -> [String]? {
     return names.isEmpty ? nil : names.sorted()
 }
 
+/// Every safetensors file in `modelDirectory` that may hold this model's
+/// weights. The index-manifest contract in ``loadWeights`` narrows this
+/// further for JANG bundles.
+func candidateShardURLs(in modelDirectory: URL, skipDSV4Sidecar: Bool) -> [URL] {
+    var urls: [URL] = []
+    let indexedNames = Set(indexedShardFileNames(at: modelDirectory) ?? [])
+    let enumerator = FileManager.default.enumerator(
+        at: modelDirectory, includingPropertiesForKeys: nil)!
+    for case let url as URL in enumerator {
+        guard url.pathExtension == "safetensors" else { continue }
+        if url.lastPathComponent == "jangtq_runtime.safetensors" { continue }
+        // Converter calibration captures are provenance artifacts, not
+        // inference weights.  DSV4's AWQ/imatrix converter folds these
+        // statistics completely into the indexed model tensors and marks
+        // the resulting bundle as requiring no runtime sidecar.  Loading
+        // the capture alongside the 102 indexed shards injects keys such
+        // as `layers.0.experts_input` into model.update(), which correctly
+        // rejects them as unhandled parameters.
+        if isAuxiliaryCalibrationSafetensor(url.lastPathComponent) {
+            LoadDiagnostics.write(Data(
+                "[loadWeights] skipping non-inference calibration artifact \(url.lastPathComponent)\n".utf8))
+            continue
+        }
+        if isNestedModelBundleShard(url, in: modelDirectory, indexedNames: indexedNames) {
+            LoadDiagnostics.write(Data(
+                "[loadWeights] skipping \(url.path): it belongs to a nested model with its own config.json\n".utf8))
+            continue
+        }
+        if skipDSV4Sidecar
+            && url.lastPathComponent == "jangtq_stacked.safetensors"
+        {
+            LoadDiagnostics.write(Data(
+                "[loadWeights] VMLX_DSV4_SKIP_SIDECAR=1 — skipping jangtq_stacked.safetensors\n".utf8))
+            continue
+        }
+        urls.append(url)
+    }
+    return urls
+}
+
+/// A safetensors file below a subdirectory that has its own config.json
+/// belongs to another model: a drafter shipped beside its target, such as
+/// the `mtp-drafter/` in bottlecapai/ThinkingCap-Qwen3.8-27B-MLX-4bit-DWQ.
+/// Merged into the target, its prefix-free keys (`fc`, `layers`, `norm`)
+/// fail `model.update()` as unhandled parameters. A file the root index
+/// names is still this model's.
+private func isNestedModelBundleShard(
+    _ url: URL, in modelDirectory: URL, indexedNames: Set<String>
+) -> Bool {
+    let base = modelDirectory.standardizedFileURL.resolvingSymlinksInPath()
+    let baseComponents = base.pathComponents
+    // Only the directories are resolved: a Hugging Face cache stores every file as a symlink into
+    // `blobs/`, and resolving the file itself would lose its place in the bundle.
+    let fileComponents = url.deletingLastPathComponent().standardizedFileURL
+        .resolvingSymlinksInPath().pathComponents + [url.lastPathComponent]
+    guard fileComponents.count > baseComponents.count + 1,
+        Array(fileComponents.prefix(baseComponents.count)) == baseComponents
+    else { return false }
+    let relative = fileComponents.dropFirst(baseComponents.count)
+    if indexedNames.contains(relative.joined(separator: "/")) { return false }
+    var directory = base
+    for component in relative.dropLast() {
+        directory.appendPathComponent(component, isDirectory: true)
+        if FileManager.default.fileExists(
+            atPath: directory.appendingPathComponent("config.json").path)
+        {
+            return true
+        }
+    }
+    return false
+}
+
 private func loadJangConfigSanitizeMetadata(at modelDirectory: URL) -> [String: String] {
     guard let url = JangLoader.findConfigPath(at: modelDirectory),
         let data = try? Data(contentsOf: url),
@@ -328,33 +400,8 @@ public func loadWeights(
         // docs/OSAURUS-DSV4-INTEGRATION.md.
         let skipDSV4Sidecar =
             ProcessInfo.processInfo.environment["VMLX_DSV4_SKIP_SIDECAR"] == "1"
-        var allShardURLs: [URL] = []
-        let enumerator = FileManager.default.enumerator(
-            at: modelDirectory, includingPropertiesForKeys: nil)!
-        for case let url as URL in enumerator {
-            guard url.pathExtension == "safetensors" else { continue }
-            if url.lastPathComponent == "jangtq_runtime.safetensors" { continue }
-            // Converter calibration captures are provenance artifacts, not
-            // inference weights.  DSV4's AWQ/imatrix converter folds these
-            // statistics completely into the indexed model tensors and marks
-            // the resulting bundle as requiring no runtime sidecar.  Loading
-            // the capture alongside the 102 indexed shards injects keys such
-            // as `layers.0.experts_input` into model.update(), which correctly
-            // rejects them as unhandled parameters.
-            if isAuxiliaryCalibrationSafetensor(url.lastPathComponent) {
-                LoadDiagnostics.write(Data(
-                    "[loadWeights] skipping non-inference calibration artifact \(url.lastPathComponent)\n".utf8))
-                continue
-            }
-            if skipDSV4Sidecar
-                && url.lastPathComponent == "jangtq_stacked.safetensors"
-            {
-                LoadDiagnostics.write(Data(
-                    "[loadWeights] VMLX_DSV4_SKIP_SIDECAR=1 — skipping jangtq_stacked.safetensors\n".utf8))
-                continue
-            }
-            allShardURLs.append(url)
-        }
+        var allShardURLs = candidateShardURLs(
+            in: modelDirectory, skipDSV4Sidecar: skipDSV4Sidecar)
         // FINAL bundle-layout contract (2026-09-04, JANG bundles): when the
         // bundle ships `model.safetensors.index.json`, the index IS the load
         // manifest — load exactly the files its weight_map names, nothing
@@ -449,6 +496,10 @@ public func loadWeights(
                         + "non-indexed safetensors file(s) in the bundle\n").utf8))
             }
             allShardURLs = selected
+        }
+        if hadamardContract?.supportsPrismV2MTP == true {
+            let draftPath = PrismNativeMTP.sidecar(at: modelDirectory).standardizedFileURL.path
+            allShardURLs.removeAll { $0.standardizedFileURL.path == draftPath }
         }
         // Detect mixed `model-NNNNN-of-MMMMM.safetensors` sets: parse
         // the trailing `MMMMM` total and group by it. >1 distinct total
@@ -732,7 +783,25 @@ public func loadWeights(
     {
         metadata[key] = value
     }
+    let loadPrismMTP = loadPreservedMTP && hadamardContract?.supportsPrismV2MTP == true
+        && FileManager.default.fileExists(atPath: PrismNativeMTP.sidecar(at: modelDirectory).path)
+    if loadPrismMTP {
+        for (name, weight) in try PrismNativeMTP.load(at: modelDirectory, model: model) {
+            guard weights.updateValue(weight, forKey: name) == nil else {
+                throw JangLoaderError.invalidConfig("duplicate Prism MTP tensor: \(name)")
+            }
+        }
+    }
     weights = model.sanitize(weights: weights, metadata: metadata)
+
+    // The Prism v2 runtime expects FP16 inference even though its source norms
+    // and GDN parameters are stored in FP32. Keep transform signs in FP32 for
+    // the FWHT and preserve the packed UInt32 weights.
+    if hadamardContract?.supportsPrismV2MTP == true {
+        for (name, array) in weights where array.dtype == .float32 && !name.hasSuffix(".signs") {
+            weights[name] = array.asType(.float16)
+        }
+    }
 
     // JANGTQ native: load the signs/codebook sidecar into the runtime cache
     // before model.update() so TurboQuantSwitchGLU has everything it needs
@@ -777,6 +846,9 @@ public func loadWeights(
     // Safe for JANGTQ-native: infer only walks `.scales` keys, so it picks
     // up the affine 8-bit attention / embed / lm_head and ignores the
     // tq_packed expert projections.
+    let perLayerQuantization = loadPrismMTP
+        ? PrismNativeMTP.quantization(extending: perLayerQuantization)
+        : perLayerQuantization
     let effectivePerLayerQuantization: BaseConfiguration.PerLayerQuantization?
     if let jangConfig {
         // Prefer config.json's explicit `quantization.group_size` over
@@ -1038,6 +1110,11 @@ public func loadWeights(
         effectivePerLayerQuantization = inferred
     }
 
+    // Install any upstream FP8 / MXFP8 / MXFP4 / NVFP4 / mixed FP8+MXFP4 / FP8+NVFP4
+    // quantized tensors natively BEFORE the MLX affine quantization walk, so they run on
+    // native 1-byte/0.5-byte Apple Silicon / M5 NAX kernels with zero BF16 bloat.
+    let upstreamFPSummary = try UpstreamFPQuantization.install(into: model, weights: &weights)
+
     // Qwen4-exp declares BF16 compute in its bundle. Its F16 affine metadata
     // is converted to BF16 below and then runs through MLX's precompiled BF16
     // quantized kernels; the custom mixed-storage kernel remains diagnostic
@@ -1097,15 +1174,15 @@ public func loadWeights(
             let gs = resolvedQuantization.groupSize
             let b = resolvedQuantization.bits
             var mode = resolvedQuantization.mode
-            if weights[biasesKey] != nil && (mode == .mxfp4 || mode == .mxfp8) {
-                // MXFP kernels have no affine zero-point/bias companion. If a
-                // converter stamped the bundle as MXFP but emitted `.biases`,
+            if weights[biasesKey] != nil && (mode == .mxfp4 || mode == .mxfp8 || mode == .nvfp4 || mode == .fp8) {
+                // FP/microscaling kernels have no affine zero-point/bias companion. If a
+                // converter stamped the bundle as FP/MXFP but emitted `.biases`,
                 // the tensor payload is affine and must be loaded that way.
                 mode = .affine
             }
 
             let quantBiases =
-                (mode == .mxfp4 || mode == .mxfp8) ? nil : weights[biasesKey]
+                (mode == .mxfp4 || mode == .mxfp8 || mode == .nvfp4 || mode == .fp8) ? nil : weights[biasesKey]
 
             // Pre-quantized safetensors already provide `.weight` +
             // `.scales` (+ optional quant `.biases`). Build the quantized
@@ -1210,7 +1287,6 @@ public func loadWeights(
         let parameters = ModuleParameters.unflattened(weights)
         try model.update(parameters: parameters, verify: [.noUnusedKeys])
     }
-    try hadamardContract?.verifyLoaded(model: model)
 
     // `weights` is only a load/update staging dictionary. Drop it before
     // any post-load dtype materialization so quantized bundles do not keep
@@ -1219,6 +1295,48 @@ public func loadWeights(
     weights.removeAll(keepingCapacity: false)
     MLX.Memory.clearCache()
 
+    // Convert float16/float32 parameters to bfloat16 to prevent AsType cascades.
+    // float16 causes AsType when mixed with internal float32 ops (softmax, RMSNorm).
+    // bfloat16 shares float32's exponent range, so promotion is cheaper/eliminated.
+    //
+    // JANGTQ caveat: TurboQuant Metal kernels infer their signature from
+    // `tq_norms`, and casting those norms to bf16 breaks routed projections
+    // (verified on MiniMax M2.7 JANGTQ_2L). Keep the JANGTQ tensors raw.
+    //
+    // Storage ownership must not change the model's numerical contract. Keep
+    // the established exact F16 affine metadata for these families, even though
+    // its bytes now live in owned buffers. The model controls activation dtype.
+    // JANGTQ kernels keep raw packed/norm tensors; only the families with an
+    // established BF16 affine requirement convert their remaining parameters.
+    let autoJANGTQMmapBFloat16 = requiresJANGTQMmapBFloat16(modelDirectory)
+    // SPEED-CRITICAL: keep exact affine metadata and GDN fused-row replacement.
+    // The Oct 14 Allosaurus/Flash-Next regression disabled fusion when metadata
+    // was counted as a nonreplaceable bank. Storage changes need matched app
+    // adaptive-MTP code/prose timings; a loader test alone is insufficient.
+    let preserveJANGAffineDtypes = !isJANGTQNative
+        && (shouldPreserveGemma4JANGAffineMmapDtypes(modelDirectory: modelDirectory)
+            || shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: modelDirectory)
+            || shouldPreserveDeepseekV4PrestackedAffineMmapDtypes(modelDirectory: modelDirectory))
+    // The JANG Hadamard conversion preserves stored tensor dtypes. Prism v2
+    // bundles have already received their declared FP16 policy above.
+    let materialiseBFloat16 =
+        hadamardContract == nil
+        && !model.preservesCheckpointParameterDTypes
+        && !preserveJANGAffineDtypes
+        && (!isJANGTQNative || autoJANGTQMmapBFloat16)
+    if materialiseBFloat16 {
+        let protectedFP32Keys = upstreamFPSummary.protectedFloat32Keys
+            .union(UpstreamFPQuantization.protectedFloat32ParameterKeys(in: model))
+        convertToBFloat16(
+            model: model,
+            shouldSkip: { key in
+                if protectedFP32Keys.contains(key) { return true }
+                return isJANGTQNative ? isJANGTQParameterKey(key) : false
+            })
+    }
+    // Run the optional head codec after normal dtype materialisation. Its
+    // embedding output must match the effective unconverted-head path, not
+    // the earlier checkpoint dtype, or mixed F16/BF16 norms promote KV to F32.
     // Tied-head load-time quantization: quantize a plain fp16/bf16
     // `embed_tokens` at load. Tied-embedding families (Gemma4 QAT) ship
     // the decoder quantized but the 262k-vocab embedding unquantized;
@@ -1262,46 +1380,17 @@ public func loadWeights(
         }
     }
 
-    // Convert float16/float32 parameters to bfloat16 to prevent AsType cascades.
-    // float16 causes AsType when mixed with internal float32 ops (softmax, RMSNorm).
-    // bfloat16 shares float32's exponent range, so promotion is cheaper/eliminated.
-    //
-    // JANGTQ caveat: TurboQuant Metal kernels infer their signature from
-    // `tq_norms`, and casting those norms to bf16 breaks routed projections
-    // (verified on MiniMax M2.7 JANGTQ_2L). Keep the JANGTQ tensors raw.
-    //
-    // Storage ownership must not change the model's numerical contract. Keep
-    // the established exact F16 affine metadata for these families, even though
-    // its bytes now live in owned buffers. The model controls activation dtype.
-    // JANGTQ kernels keep raw packed/norm tensors; only the families with an
-    // established BF16 affine requirement convert their remaining parameters.
-    let autoJANGTQMmapBFloat16 = requiresJANGTQMmapBFloat16(modelDirectory)
-    // SPEED-CRITICAL: keep exact affine metadata and GDN fused-row replacement.
-    // The Oct 14 Allosaurus/Flash-Next regression disabled fusion when metadata
-    // was counted as a nonreplaceable bank. Storage changes need matched app
-    // adaptive-MTP code/prose timings; a loader test alone is insufficient.
-    let preserveJANGAffineDtypes = !isJANGTQNative
-        && (shouldPreserveGemma4JANGAffineMmapDtypes(modelDirectory: modelDirectory)
-            || shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: modelDirectory)
-            || shouldPreserveDeepseekV4PrestackedAffineMmapDtypes(modelDirectory: modelDirectory))
-    // Prism's ternary QAT contract stores exact F16 scales and F32 norms,
-    // state projections and signs. Preserve that contract independent of
-    // mmap; recasting it is not the stock Qwen/JANG dtype policy.
-    let materialiseBFloat16 =
-        hadamardContract == nil
-        && !model.preservesCheckpointParameterDTypes
-        && !preserveJANGAffineDtypes
-        && (!isJANGTQNative || autoJANGTQMmapBFloat16)
-    if materialiseBFloat16 {
-        convertToBFloat16(
-            model: model,
-            shouldSkip: isJANGTQNative ? isJANGTQParameterKey : { _ in false })
-    }
     if let hadamardContract {
         try hadamardContract.verifyLoaded(model: model)
+        if let hadamardModel = model as? JangHadamardRuntimeModel {
+            hadamardModel.prepareHadamardProjectionGroups()
+        }
+        let dtypePolicy = hadamardContract.supportsPrismV2MTP
+            ? "parameter_dtype=float16"
+            : "stored_dtypes_preserved=true"
         LoadDiagnostics.write(Data(
             ("[Load] JANG Hadamard verified=\(hadamardContract.modulePaths.count) "
-                + "block=\(hadamardContract.blockSize) compute=float32 stored_dtypes_preserved=true\n").utf8))
+                + "block=\(hadamardContract.blockSize) compute=float32 \(dtypePolicy)\n").utf8))
     }
     // Always-on, one line per load: which dtype policy this load took and what
     // the parameters actually are afterwards. An f16-seeded activation stream
@@ -1481,6 +1570,7 @@ func shouldPreserveQwen4ExpJANGAffineMmapDtypes(modelDirectory: URL) -> Bool {
     let outerType = ((object["model_type"] as? String) ?? "").lowercased()
     let textType = ((textConfig?["model_type"] as? String) ?? "").lowercased()
     return outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text"
 }
 
 func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
@@ -1496,7 +1586,8 @@ func shouldUseQwen4ExpNativeBF16Affine(modelDirectory: URL) -> Bool {
     let dtype = ((textConfig?["dtype"] as? String)
         ?? (object["dtype"] as? String)
         ?? "").lowercased()
-    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text")
+    return (outerType == "qwen4_exp" || textType == "qwen4_exp_text"
+        || outerType == "qwen4_moe" || textType == "qwen4_moe_text")
         && ["bfloat16", "bf16"].contains(dtype)
 }
 
@@ -1550,7 +1641,7 @@ func requiresJANGTQMmapBFloat16(config object: [String: Any]) -> Bool {
     let config = (object["text_config"] as? [String: Any]) ?? object
     let modelType = ((config["model_type"] as? String) ?? (object["model_type"] as? String) ?? "")
         .lowercased()
-    if modelType == "nemotron_h" || modelType == "bailing_hybrid" {
+    if modelType == "nemotron_h" || modelType == "bailing_hybrid" || modelType == "bailing_moe_v3_vl" {
         return true
     }
     guard modelType == "qwen3_5_moe" || modelType == "qwen3_5_moe_text" else {

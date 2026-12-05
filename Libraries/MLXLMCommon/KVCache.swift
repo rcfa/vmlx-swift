@@ -85,6 +85,57 @@ public protocol DiskCacheStateProviding: KVCache {
     func restoreDiskCacheState(_ state: [MLXArray], metadata: [String], offset: Int) -> Bool
 }
 
+/// A cache whose rows below `offset` never change once written: it only appends and trims (no rotation, compaction or
+/// in-place requantization), and growth copies the old rows into a larger buffer unchanged. A view of its first `rows`
+/// rows therefore stays exact while the cache is not updated in place, so the end-of-turn prompt-boundary stores can
+/// write views of the finished cache instead of copies (`TokenIterator.storeCacheAfterGeneration`).
+public protocol AppendOnlyRowsCache: KVCache {
+    /// A cache holding views (not copies) of this cache's first `rows` rows; it shares this cache's buffers. Take it only
+    /// when this cache will not be updated in place again (after generation) or is itself such a view.
+    func prefixView(rows: Int) -> any KVCache
+    /// True for a cache made by ``prefixView(rows:)``: its state is views, nothing was materialized for it.
+    var isPrefixView: Bool { get }
+    /// Whether this instance really is append-only (a conforming base class can have subclasses that are not).
+    var supportsPrefixViews: Bool { get }
+}
+
+extension AppendOnlyRowsCache {
+    public var supportsPrefixViews: Bool { true }
+}
+
+/// Plain K/V caches append and trim only; subclasses that rotate, chunk or quantize are excluded by exact type, as in
+/// ``AppendOnlyPromptCheckpoint``.
+extension KVCacheSimple: AppendOnlyRowsCache {
+    public var supportsPrefixViews: Bool { AppendOnlyPromptCheckpoint.isAppendOnly(self) }
+
+    public func prefixView(rows: Int) -> any KVCache {
+        guard let view = appendOnlyPrefix(self, count: rows, owned: false) as? KVCacheSimple else {
+            preconditionFailure("KVCacheSimple prefix view of \(rows) rows, cache has \(offset)")
+        }
+        view.isPrefixView = true
+        return view
+    }
+}
+
+/// Every layer appends only (``AppendOnlyRowsCache``) and holds at least `rows` rows.
+public func cacheSupportsPrefixViews(_ cache: [KVCache], rows: Int) -> Bool {
+    !cache.isEmpty && cache.allSatisfy {
+        ($0 as? AppendOnlyRowsCache).map { $0.supportsPrefixViews && $0.offset >= rows } ?? false
+    }
+}
+
+/// Views of the first `rows` rows of every layer (``AppendOnlyRowsCache/prefixView(rows:)``), or nil when a layer does
+/// not support them.
+public func prefixViews(of cache: [KVCache], rows: Int) -> [KVCache]? {
+    guard rows > 0, cacheSupportsPrefixViews(cache, rows: rows) else { return nil }
+    return cache.map { ($0 as! AppendOnlyRowsCache).prefixView(rows: rows) }
+}
+
+/// Every layer is a ``AppendOnlyRowsCache/prefixView(rows:)`` view (storing it materializes nothing).
+public func cacheIsPrefixViews(_ cache: [KVCache]) -> Bool {
+    !cache.isEmpty && cache.allSatisfy { ($0 as? AppendOnlyRowsCache)?.isPrefixView == true }
+}
+
 /// Materialize an OWNED copy of a cache state array for `copy()`.
 ///
 /// The previous idiom, `x[.ellipsis]`, is a slice — and `Slice::eval` shares
@@ -157,6 +208,9 @@ public protocol HybridPoolCache: RotatingKVCacheWrapper {
     var compressRatio: Int { get }
     var slidingWindow: Int { get }
 
+    /// True when rotating local attention reads the same tensor as keys and values.
+    var sharesLocalKeysAndValues: Bool { get }
+
     /// Pool tensors — `nil` when no rows have been emitted yet.
     func hybridPool(branch: HybridPoolBranch) -> MLXArray?
     func setHybridPool(branch: HybridPoolBranch, value: MLXArray?)
@@ -164,6 +218,55 @@ public protocol HybridPoolCache: RotatingKVCacheWrapper {
     /// Per-branch incomplete-window buffer state.
     func hybridBuffers(branch: HybridPoolBranch) -> (kv: MLXArray?, gate: MLXArray?)
     func setHybridBuffers(branch: HybridPoolBranch, kv: MLXArray?, gate: MLXArray?)
+
+    /// Model-owned per-sequence token history that must travel with the
+    /// cache (DeepSeek-V4.1 Engram n-gram tail). `nil` for every other
+    /// family. Copies, trims and disk round-trips carry it so a restored
+    /// prefix hashes its suffix exactly like an uninterrupted run.
+    var auxiliaryTokenHistory: HybridPoolTokenHistory? { get set }
+
+    /// True when a restored layer is only valid together with
+    /// ``auxiliaryTokenHistory`` covering its offset. A disk record that
+    /// lacks it is refused (re-prefill) instead of guessing the history.
+    var requiresAuxiliaryTokenHistory: Bool { get }
+
+    /// Model-owned trailing hidden rows that travel with the cache (the
+    /// DeepSeek-V4.1 dSpark draft-window tail: the target-layer hidden of the
+    /// last committed positions). Optional and speed-only: a cache without it
+    /// is still exact, the drafter just starts with a shorter window. `nil`
+    /// for every other family.
+    var auxiliaryHiddenTail: HybridPoolHiddenTail? { get set }
+}
+
+/// Trailing token history for ``HybridPoolCache/auxiliaryTokenHistory``:
+/// `tokens[k]` belongs to absolute position `endPosition - tokens.count + k`.
+public struct HybridPoolTokenHistory: Sendable, Equatable {
+    public var endPosition: Int
+    public var tokens: [Int32]
+
+    public init(endPosition: Int, tokens: [Int32]) {
+        self.endPosition = endPosition
+        self.tokens = tokens
+    }
+
+    /// First absolute position covered.
+    public var startPosition: Int { endPosition - tokens.count }
+}
+
+public extension HybridPoolCache {
+    var sharesLocalKeysAndValues: Bool { false }
+
+    var auxiliaryTokenHistory: HybridPoolTokenHistory? {
+        get { nil }
+        set {}
+    }
+
+    var requiresAuxiliaryTokenHistory: Bool { false }
+
+    var auxiliaryHiddenTail: HybridPoolHiddenTail? {
+        get { nil }
+        set {}
+    }
 }
 
 /// One independently encoded row segment from a DSV4 compressor/indexer pool.
@@ -225,6 +328,29 @@ public protocol QuantizedHybridPoolCache: HybridPoolCache {
         segments: [HybridPoolQuantizedSegment]
     )
     func hybridPoolRetainedByteCount(branch: HybridPoolBranch) -> Int
+    /// Code width this cache encodes pool rows with (8 for DSV4-0731, 4 for
+    /// DeepSeek-V4.1). A restored record must carry the same width.
+    var hybridPoolQuantizationBits: Int { get }
+}
+
+public extension QuantizedHybridPoolCache {
+    var hybridPoolQuantizationBits: Int { 8 }
+}
+
+/// Code widths the DSV4 quantized-pool disk schema accepts. 4-bit codes are
+/// packed two per byte along the group axis.
+public enum HybridPoolQuantizedSchema {
+    public static let supportedBits: Set<Int> = [4, 8]
+
+    /// Largest row count of one on-disk pool segment. The reader refuses
+    /// anything longer, so the writer splits longer segments (the V4.1
+    /// contiguous slab is a single segment of every live row) at this size.
+    public static let maxSegmentRows = 16 * 1024
+
+    /// Packed code columns per affine group for `bits`.
+    public static func packedGroupWidth(groupSize: Int, bits: Int) -> Int {
+        bits == 4 ? groupSize / 2 : groupSize
+    }
 }
 
 /// Cache implementations whose retained representation is smaller than their
@@ -462,6 +588,11 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
     internal var keys: MLXArray?
     internal var values: MLXArray?
     public var step = 256
+    /// Set on a cache made by ``prefixView(rows:)`` (``AppendOnlyRowsCache``).
+    public internal(set) var isPrefixView = false
+    /// A capacity hint (``reserveRows(until:)``): the next growth allocates room up to this row count at once instead
+    /// of the rows of the update that needs it; consumed by that growth. Capacity only: rows and readers are unchanged.
+    public private(set) var reservedRowsUntil: Int?
 
     public override init() {
         super.init()
@@ -469,6 +600,18 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
 
     public override func innerState() -> [MLXArray] {
         [self.keys, self.values].compactMap { $0 }
+    }
+
+    /// Make the next capacity growth room for `until` rows in total (a prefill of known length: the lanes grow once,
+    /// not at every chunk). nil clears the hint. Nothing is allocated here.
+    public func reserveRows(until: Int?) {
+        reservedRowsUntil = until.flatMap { $0 > offset ? $0 : nil }
+    }
+
+    /// Bytes one more row costs on the K and V buffers (0 before the first update).
+    public var rowBytes: Int {
+        guard let keys, let values, keys.dim(2) > 0, values.dim(2) > 0 else { return 0 }
+        return keys.nbytes / keys.dim(2) + values.nbytes / values.dim(2)
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -486,7 +629,19 @@ public class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
             let kHeadDim = keys.dim(3)
             let vHeadDim = values.dim(3)
 
-            let nSteps = (step + keys.dim(2) - 1) / step
+            var needed = keys.dim(2)
+            if let until = reservedRowsUntil {
+                needed = Swift.max(needed, until - previous)
+                reservedRowsUntil = nil
+            } else if let currentKeys = self.keys {
+                // Geometric-then-capped growth (2x up to +16384 rows per step) eliminates
+                // O(N^2 / 256) multi-TB copies at 128K-1M context while keeping short prompts
+                // (<= 256) at exact `step = 256` granularity.
+                let currentCap = currentKeys.dim(2)
+                let targetCap = Swift.min(Swift.max(step, currentCap * 2), currentCap + 16_384)
+                needed = Swift.max(needed, targetCap - previous)
+            }
+            let nSteps = (step + needed - 1) / step
             let kShape = [B, kvHeads, nSteps * step, kHeadDim]
             let vShape = [B, kvHeads, nSteps * step, vHeadDim]
             let newK = MLXArray.zeros(kShape, dtype: keys.dtype)
@@ -701,10 +856,47 @@ public class QSAKVCache: KVCacheSimple {
     /// pass, bit-identical, and resumes incrementally after that.
     public var derivedPooledBlocks: MLXArray?
     public var derivedPooledBlockCount: Int = 0
+    /// Compress ratio of `derivedPooledBlocks`, recorded when appending so `trim` can
+    /// rewind `derivedPooledBlockCount` in O(1) instead of discarding and rebuilding
+    /// every block on each speculative rejection.
+    public var derivedPooledCompressRatio: Int = 0
 
     public func dropDerivedPooledBlocks() {
         derivedPooledBlocks = nil
         derivedPooledBlockCount = 0
+        derivedPooledCompressRatio = 0
+    }
+
+    /// Append newly completed pooled blocks into a capacity-doubling buffer (matching
+    /// `updateIndexerKeys`), avoiding O(N^2) concatenation copies across long decode.
+    public func appendDerivedPooledBlocks(_ fresh: MLXArray, compressRatio: Int) {
+        let count = fresh.dim(1)
+        guard count > 0 else { return }
+        if derivedPooledCompressRatio != 0 && derivedPooledCompressRatio != compressRatio {
+            dropDerivedPooledBlocks()
+        }
+        derivedPooledCompressRatio = compressRatio
+        let previous = derivedPooledBlockCount
+        let end = previous + count
+        let batch = fresh.dim(0)
+        let dim = fresh.dim(2)
+        if derivedPooledBlocks == nil
+            || derivedPooledBlocks!.dim(0) != batch
+            || derivedPooledBlocks!.dim(2) != dim
+            || end > derivedPooledBlocks!.dim(1)
+        {
+            let existingCap = derivedPooledBlocks?.dim(1) ?? 0
+            let minStep = max(64, step / max(1, compressRatio))
+            var newCap = max(minStep, existingCap * 2)
+            while newCap < end { newCap *= 2 }
+            let storage = MLXArray.zeros([batch, newCap, dim], dtype: fresh.dtype)
+            if previous > 0, let old = derivedPooledBlocks {
+                storage[0..., ..<previous, 0...] = old[0..., ..<previous, 0...]
+            }
+            derivedPooledBlocks = storage
+        }
+        derivedPooledBlocks?[0..., previous ..< end, 0...] = fresh
+        derivedPooledBlockCount = end
     }
 
     public func updateIndexerKeys(_ rawKeys: MLXArray) -> MLXArray {
@@ -743,7 +935,14 @@ public class QSAKVCache: KVCacheSimple {
             && indexerKeyStorage?.dtype == rawKeys.dtype
         if !sameLayout || end > indexerStorageCapacity {
             let quantum = max(1, step)
-            let capacity = ((end + quantum - 1) / quantum) * quantum
+            var targetEnd = end
+            if let until = reservedRowsUntil {
+                targetEnd = max(targetEnd, until)
+            } else if sameLayout, indexerStorageCapacity > 0 {
+                let geomCap = min(max(quantum, indexerStorageCapacity * 2), indexerStorageCapacity + 16_384)
+                targetEnd = max(targetEnd, geomCap)
+            }
+            let capacity = ((targetEnd + quantum - 1) / quantum) * quantum
             var storage = MLXArray.zeros(
                 [rawKeys.dim(0), capacity, rawKeys.dim(2)], dtype: rawKeys.dtype)
             if previous > 0, let old = indexerKeyStorage {
@@ -799,10 +998,41 @@ public class QSAKVCache: KVCacheSimple {
         let trimmed = super.trim(n)
         if trimmed > 0 {
             indexerKeyCount = min(indexerKeyCount, offset)
-            // Rollback invalidates trailing blocks; rebuild from raw keys.
-            dropDerivedPooledBlocks()
+            if derivedPooledCompressRatio > 0 {
+                // Completed blocks strictly before `offset` remain bit-identical;
+                // rewind the count in O(1) so speculative rollbacks never rebuild
+                // the entire pooled history.
+                derivedPooledBlockCount = min(
+                    derivedPooledBlockCount, offset / derivedPooledCompressRatio)
+            } else {
+                dropDerivedPooledBlocks()
+            }
         }
         return trimmed
+    }
+
+    public override func compactTreeWindow(window: Int, keptRows: [Int]) -> Bool {
+        let start = offset - window
+        guard start >= 0, keptRows.count <= window else { return false }
+        let keep = keptRows.count
+        guard super.compactTreeWindow(window: window, keptRows: keptRows) else { return false }
+        if let storage = indexerKeyStorage, indexerKeyCount >= start + window {
+            if keptRows != Array(0 ..< keep) {
+                let index = MLXArray(keptRows.map { Int32(start + $0) })
+                let moved = take(storage[0..., ..<indexerKeyCount, 0...], index, axis: 1)
+                indexerKeyStorage?[0..., start ..< (start + keep), 0...] = moved
+            }
+            indexerKeyCount = start + keep
+        } else {
+            indexerKeyCount = min(indexerKeyCount, offset)
+        }
+        if derivedPooledCompressRatio > 0 {
+            derivedPooledBlockCount = min(
+                derivedPooledBlockCount, offset / derivedPooledCompressRatio)
+        } else {
+            dropDerivedPooledBlocks()
+        }
+        return true
     }
 
     public override func copy() -> any KVCache {
@@ -1010,6 +1240,49 @@ public class RotatingKVCache: BaseKVCache, CustomDebugStringConvertible {
         let effective = grown ? min(capacity + step, maxCacheSize) : capacity
         let start = (idx >= effective) ? keep : idx
         return start + S <= effective
+    }
+
+    /// Release the rows a multi-token update kept beyond the window.
+    ///
+    /// After an `S`-token concat update the buffers hold `maxSize - 1 + S` rows
+    /// (every query of that update needed its full window). No later update reads
+    /// more than the newest `maxSize`: the next concat keeps `maxSize - 1` and the
+    /// next in-place write trims to `maxSize` first. Keeping exactly those rows (a
+    /// gather, so the large buffer is really freed) leaves every later update and
+    /// `state` identical while the retained window stops scaling with the prefill
+    /// chunk. Opt-in (DeepSeek-V4.1); a no-op unless the buffers are in temporal
+    /// order and longer than the window.
+    public func compactToWindow() {
+        guard keep == 0, let keys, let values else { return }
+        let rows = keys.dim(2)
+        guard rows > maxCacheSize, idx == rows, values.dim(2) == rows else { return }
+        let tail = MLXArray(Int32(rows - maxCacheSize) ..< Int32(rows))
+        self.keys = take(keys, tail, axis: 2)
+        self.values = take(values, tail, axis: 2)
+        idx = maxCacheSize
+    }
+
+    /// Drop every cached row and continue at absolute position `position` with an empty
+    /// window. The next update starts the window there (RoPE and mask positions follow
+    /// `offset`). DeepSeek-V4.1 prompt-suffix pruning: a late layer whose earlier prompt rows
+    /// nothing reads computes only a trailing range of a prefill chunk.
+    public func restartWindow(at position: Int) {
+        precondition(position >= offset, "restartWindow cannot move a window backwards")
+        keys = nil
+        values = nil
+        idx = 0
+        offset = position
+    }
+
+    /// Update a cache whose complete history uses the same latent for K and V.
+    /// The caller consumes K only. Retaining the independent, unevaluated V
+    /// updates would keep every old row's forward graph and completion event.
+    /// Keep V aligned with the updated K using a fresh handle, so later writes
+    /// cannot mutate both Swift objects through one shared MLXArray instance.
+    public func updateSharedKV(_ kv: MLXArray) -> MLXArray {
+        let result = update(keys: kv, values: kv).0
+        values = keys.map { $0.reshaped($0.shape) }
+        return result
     }
 
     public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
@@ -1669,9 +1942,34 @@ public class MambaCache: ArraysCache {
         super.init(size: slots, leftPadding: leftPadding)
     }
 
+    /// Host-side mirror of PLE previous-context token IDs (slot 2) to eliminate
+    /// synchronous GPU->CPU `asArray` readbacks on every decode token. Automatically
+    /// cleared on any direct write to slot 2 or `state` restore.
+    public var pleHostHistory: [Int32]?
+    /// Host-side mirror of staged verify `[priorHistory + blockIds]` for PLE so
+    /// `commitVerifyStaged` updates `pleHostHistory` on host without forcing a
+    /// GPU->CPU readback on the next cycle.
+    public var pleStagedHostHistory: [Int32]?
+
+    public override subscript(idx: Int) -> MLXArray? {
+        get { super[idx] }
+        set {
+            if idx == 2 { pleHostHistory = nil }
+            super[idx] = newValue
+        }
+    }
+
+    public func setPLEHistory(_ array: MLXArray, hostValues: [Int32]) {
+        super[2] = array
+        pleHostHistory = hostValues
+    }
+
     public override var state: [MLXArray] {
         get { (0..<persistentSlotCount).compactMap { self[$0] } }
-        set { super.state = newValue }
+        set {
+            pleHostHistory = nil
+            super.state = newValue
+        }
     }
 
     public func recordPrefixCommitState(length: Int, arrays: [MLXArray], offset: Int) {
@@ -1781,6 +2079,7 @@ public class MambaCache: ArraysCache {
     public func clearVerifyStaging() {
         verifyStagingSlots = Array(repeating: nil, count: verifyStagingSlots.count)
         verifyStagedRowStates = nil
+        pleStagedHostHistory = nil
     }
 
     /// Row-exact staged verify only: the recurrent state after each verify row, so a partial
@@ -1798,6 +2097,7 @@ public class MambaCache: ArraysCache {
         copySlots(into: new)
         new.offset = self.offset
         new.leftPadding = self.leftPadding
+        new.pleHostHistory = self.pleHostHistory
         return new
     }
 }
@@ -1905,8 +2205,10 @@ public func savePromptCache(
     // Ordinary layouts retain Python-compatible names. Extended recurrent
     // records use a distinct class tag so older readers reject rather than
     // silently seating a partial state into their default two-slot cache.
-    let cacheClasses = cache.map { cache -> String in
+    let cacheClasses = try cache.map { cache -> String in
         switch cache {
+        case is TemporalWindowKVCache:
+            return "VmlxTemporalWindowKVCacheV1"  // metaState [identifier, offset]; older readers reject the tag
         case is ChunkedKVCache:
             return "ChunkedKVCache"  // Must precede KVCacheSimple because of inheritance
         case is KVCacheSimple:
@@ -1921,6 +2223,10 @@ public func savePromptCache(
             return "ArraysCache"
         case is CacheList:
             return "CacheList"
+        case let custom as any DiskCacheStateProviding:
+            // A model-owned state written under the basic tag cannot be loaded back (its metaState is not a basic
+            // cache's): refuse here instead of writing a file whose load traps.
+            throw KVCacheError(message: "Cannot save \(custom.diskCacheStateIdentifier) cache state as a prompt cache")
         default:
             return "KVCache"  // Default fallback
         }
@@ -2042,6 +2348,20 @@ public func loadPromptCache(
             for (slot, state) in zip(occupied, cacheData[i]) { mamba[slot] = state }
             mamba.offset = offset
             caches.append(mamba)
+            continue
+        case "VmlxTemporalWindowKVCacheV1":
+            let info = i < cacheInfo.count ? cacheInfo[i] : []
+            let prefix = "temporal-window-kv-v1-window-"
+            guard info.count == 2, info[0].hasPrefix(prefix), let window = Int(info[0].dropFirst(prefix.count)),
+                window > 0, let offset = Int(info[1])
+            else { throw KVCacheError(message: "Invalid windowed cache metadata \(info)") }
+            let windowed = TemporalWindowKVCache(window: window)
+            guard (offset == 0 && cacheData[i].isEmpty)
+                || windowed.restoreDiskCacheState(cacheData[i], metadata: info, offset: offset)
+            else {
+                throw KVCacheError(message: "Windowed cache rows do not cover position \(offset)")
+            }
+            caches.append(windowed)
             continue
         case "ArraysCache":
             // Size doesn't matter here as it's only needed to initialize the `cache` container inside
@@ -2360,7 +2680,7 @@ public func maybeQuantizeKVCache(
                 // cache that has no indexer lane (and `fromSimpleCache`
                 // refuses 3-array state, yielding an EMPTY cache) — the
                 // qwen4_exp sparse selector then diverges (osaurus#2525).
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     "[kv quant] skipping QSA layer \(i): TurboQuant promotion would drop the indexer lane.\n".utf8))
                 continue
             }

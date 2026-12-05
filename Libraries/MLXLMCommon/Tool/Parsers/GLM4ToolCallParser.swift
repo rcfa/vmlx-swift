@@ -84,6 +84,7 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
         }
 
         var arguments: [String: any Sendable] = [:]
+        var argumentOrder: [String] = []
 
         // An unfinished pair invalidates the entire call. Returning the pairs
         // parsed so far can execute a different operation from the emitted one.
@@ -116,14 +117,18 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
                     of: "</arg_value>", range: valueStart.upperBound ..< text.endIndex)
             else { return nil }
 
-            let value = String(text[valueStart.upperBound ..< valueEnd.lowerBound])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawValue = String(text[valueStart.upperBound ..< valueEnd.lowerBound])
 
-            // GLM4: deserialize if NOT a string type in schema
-            if !isStringType(funcName: funcName, argName: key, tools: tools) {
-                arguments[key] = tryParseJSON(value) ?? value
+            // GLM4: deserialize if NOT a string type in schema. The template
+            // writes a string argument between the tags with no padding, so a
+            // declared string keeps its exact bytes: a leading newline that
+            // makes a blank line in an appended file is content, not layout.
+            argumentOrder.append(key)
+            if isStringType(funcName: funcName, argName: key, tools: tools) {
+                arguments[key] = rawValue
             } else {
-                arguments[key] = value
+                let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                arguments[key] = tryParseJSON(value) ?? value
             }
 
             searchRange = valueEnd.upperBound ..< text.endIndex
@@ -131,7 +136,11 @@ public struct GLM4ToolCallParser: ToolCallParser, Sendable {
 
         guard text[searchRange].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
-        return ToolCall(function: .init(name: funcName, arguments: arguments))
+        return ToolCall(
+            function: .init(
+                name: funcName,
+                arguments: arguments,
+                argumentOrder: argumentOrder.isEmpty ? nil : argumentOrder))
     }
 
     /// Whether a bare `<tool_call>` body reads as a function identifier

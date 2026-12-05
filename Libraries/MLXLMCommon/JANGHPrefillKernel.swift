@@ -14,13 +14,17 @@ final class JANGHPrefillKernel {
     private let codebookHeader: String
     private var kernels: [String: MLXFast.MLXFastKernel] = [:]
     private let lock = NSLock()
+    /// The fused gate/up epilogue's activation (NAX `tq_act` and the steel fallback). `.silu` keeps every existing
+    /// kernel source and cache key unchanged.
+    private let activation: JANGTActivation
     private let rotation = JANGHRowRotation()
 
     init(
         contract: JANGHFormatContract, module: String, upModule: String? = nil,
-        enableDenseSmallTile: Bool = false
+        enableDenseSmallTile: Bool = false, activation: JANGTActivation = .silu
     ) throws {
         self.enableDenseSmallTile = enableDenseSmallTile
+        self.activation = activation
         guard let projection = contract.projections[module],
             upModule == nil || contract.projections[upModule!] != nil
         else { throw JANGHFormatContract.ValidationError.invalid("missing prefill projection") }
@@ -55,22 +59,36 @@ final class JANGHPrefillKernel {
     /// Dense verify-window split-K (`projectDenseSplitK`). `VMLX_JANGH_SPLITK=0` restores the 16-row tile.
     static let denseSplitKEnabled: Bool = RuntimeEnvironment.value("VMLX_JANGH_SPLITK") != "0"
 
+    /// Fused gate+up+act & expert-aligned 64-thread `BlockMMA` Steel kernel on M1-M4 GPUs
+    /// (`VMLX_JANGH_STEEL_FUSED=0` restores unfused two-pass Steel).
+    static let steelFusedEnabled: Bool = RuntimeEnvironment.value("VMLX_JANGH_STEEL_FUSED") != "0"
+
     // Only immutable dense-bank owners opt in; routed/K2 callers retain their old tile.
     private let smallTileAdmission = JANGHDenseFastAdmission(enabled: true)
 
     static var nativeBackend: Backend {
+        if RuntimeEnvironment.value("VMLX_EMULATE_NO_NAX") == "1" {
+            return .steel
+        }
         #if os(macOS)
             guard #available(macOS 26.2, *) else { return .steel }
-            let architecture = GPU.deviceInfo().architecture
-            let parts = architecture.split(separator: "g").last.map(String.init) ?? ""
-            let digits = String(parts.prefix(while: { $0.isNumber }))
-            guard let generation = Int(digits), let kind = parts.dropFirst(digits.count).first else {
-                return .steel
-            }
-            return generation >= (kind == "p" ? 18 : 17) ? .nax : .steel
+            return backend(forMetalArchitecture: GPU.deviceInfo().architecture)
         #else
             return .steel
         #endif
+    }
+
+    static func backend(forMetalArchitecture architecture: String) -> Backend {
+        // Metal uses ...g<generation><kind>; g is also the trailing kind
+        // for base GPUs. Splitting on g discards that final kind.
+        guard let kind = architecture.last, "gspd".contains(kind) else { return .steel }
+        let stem = architecture.dropLast()
+        guard let marker = stem.lastIndex(of: "g"),
+            let generation = Int(stem[stem.index(after: marker)...])
+        else {
+            return .steel
+        }
+        return generation >= (kind == "p" ? 18 : 17) ? .nax : .steel
     }
 
     /// The native NAX fragment helper assumes relaxed-precision layout.
@@ -82,14 +100,16 @@ final class JANGHPrefillKernel {
     }
 
     private func kernel(
-        dtype: DType, backend: Backend, fused: Bool, rotate: Bool, width: Int, tileRows: Int = 64
+        dtype: DType, backend: Backend, fused: Bool, rotate: Bool, width: Int, tileRows: Int = 64,
+        expertAligned: Bool = false
     )
         -> MLXFast.MLXFastKernel
     {
         let type = dtype == .bfloat16 ? "bfloat16_t" : dtype == .float16 ? "half" : "float"
         let key =
             "\(backend.rawValue)_\(type)_\(width)_\(upBits)_\(fused)_\(rotate)"
-            + (tileRows == 64 ? "" : "_m\(tileRows)")
+            + (tileRows == 64 ? "" : "_m\(tileRows)") + (fused ? activation.nameTag : "")
+            + (expertAligned ? "_et" : "")
         lock.lock()
         defer { lock.unlock() }
         if let value = kernels[key] { return value }
@@ -100,52 +120,63 @@ final class JANGHPrefillKernel {
                 threadgroup \(type) Wg[64 * PAD];
                 threadgroup \(type) Wu[\(fused ? 64 : 1) * PAD];
                 tq_gather_qmm_nax<\(type), \(width), \(upBits), \(fused), \(rotate), \(tileRows)>(
-                    x,wg,sg,wu,su,indices,y,meta[0],meta[1],meta[2],meta[3],lim[0],Wg,Wu,
+                    x,wg,sg,wu,su,indices,y,meta[0],meta[1],meta[2],meta[3],lim[0],\(expertAligned ? "expert_offsets,tile_offsets,meta[4]," : "")Wg,Wu,
                     threadgroup_position_in_grid,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
                 """
+            var naxSrc = JANGHPrefillSource.nax(activation: activation)
+            if expertAligned { naxSrc = JANGTPrefillKernel.expertAlignedSource(naxSrc) }
             value = MLXFast.metalKernel(
                 name: "jangh_prefill_" + key,
-                inputNames: ["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"],
+                inputNames: ["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"]
+                    + (expertAligned ? ["expert_offsets", "tile_offsets"] : []),
                 outputNames: ["y"], source: source,
-                header: JANGHPrefillHeaders.nax + codebookHeader + JANGHPrefillSource.loader + JANGHPrefillSource.nax,
+                header: JANGHPrefillHeaders.nax + codebookHeader + JANGHPrefillSource.loader + naxSrc,
                 ensureRowContiguous: false)
         } else {
             let source = """
                 constexpr int PAD = 32 + 16 / sizeof(\(type));
                 threadgroup \(type) Xs[16 * PAD];
-                threadgroup \(type) Ws[32 * PAD];
-                tq_gather_qmm_steel<\(type), \(width)>(x,wg,sg,indices,y,meta[0],meta[1],meta[2],meta[3],Xs,Ws,
+                threadgroup \(type) Wg[32 * PAD];
+                threadgroup \(type) Wu[\(fused ? 32 : 1) * PAD];
+                tq_gather_qmm_steel<\(type), \(width), \(upBits), \(fused)>(
+                    x,wg,sg,wu,su,indices,y,meta[0],meta[1],meta[2],meta[3],lim[0],\(expertAligned ? "expert_offsets,tile_offsets,meta[4]," : "")Xs,Wg,Wu,
                     threadgroup_position_in_grid,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
                 """
             value = MLXFast.metalKernel(
                 name: "jangh_prefill_" + key,
-                inputNames: ["x", "wg", "sg", "indices", "meta"], outputNames: ["y"], source: source,
-                header: JANGHPrefillHeaders.steel + codebookHeader + JANGHPrefillSource.loader + JANGHPrefillSource.steel,
+                inputNames: ["x", "wg", "sg", "wu", "su", "indices", "meta", "lim"]
+                    + (expertAligned ? ["expert_offsets", "tile_offsets"] : []),
+                outputNames: ["y"], source: source,
+                header: JANGHPrefillHeaders.steel + codebookHeader + JANGHPrefillSource.loader
+                    + JANGHPrefillSource.steel(activation: activation, expertAligned: expertAligned),
                 ensureRowContiguous: false)
         }
         kernels[key] = value
         return value
     }
 
-    /// Dense verify windows (<= 16 rows, one bank, plain linear): split-K NAX tile (`JANGHPrefillSource.naxSplitK`).
-    /// Returns nil when the shape is not eligible. Output dtype = input dtype.
+    /// Dense verify windows (<= 16 rows, one bank, plain linear): split-K NAX (`JANGHPrefillSource.naxSplitK`)
+    /// or Metal 3 Steel (`JANGHPrefillSource.steelSplitK`, M1-M4). Returns nil when the shape is not eligible.
     func projectDenseSplitK(_ input: MLXArray, packed: MLXArray, scales: MLXArray) -> MLXArray? {
         guard input.ndim == 2, input.dim(0) >= 1, input.dim(0) <= 16, packed.ndim == 3, packed.dim(0) == 1,
-            [.float16, .bfloat16].contains(input.dtype), Self.resolvedBackend(dtype: input.dtype, requested: Self.nativeBackend) == .nax
+            [.float16, .bfloat16].contains(input.dtype)
         else { return nil }
+        let selected = Self.resolvedBackend(dtype: input.dtype, requested: Self.nativeBackend)
         let m = input.dim(0), k = input.dim(1), n = packed.dim(1)
-        guard k.isMultiple(of: 64), n.isMultiple(of: 64) else { return nil }
-        let tiles = n / 64
-        let steps = k / 64
+        let tileN = selected == .nax ? 64 : 32
+        let tileK = selected == .nax ? 64 : 32
+        guard k.isMultiple(of: tileK), n.isMultiple(of: tileN) else { return nil }
+        let tiles = n / tileN
+        let steps = k / tileK
         var split = 1
         while split < 16 && tiles * split < 1024 && steps / (split * 2) >= 8 { split *= 2 }
         let type = input.dtype == .bfloat16 ? "bfloat16_t" : "half"
-        let key = "splitk_\(type)_\(bits)"
+        let key = "splitk_\(selected.rawValue)_\(type)_\(bits)"
         lock.lock()
         let kernel: MLXFast.MLXFastKernel
         if let cached = kernels[key] {
             kernel = cached
-        } else {
+        } else if selected == .nax {
             let source = """
                 constexpr int PAD = 64 + 16 / sizeof(\(type));
                 threadgroup \(type) Wg[64 * PAD];
@@ -158,6 +189,22 @@ final class JANGHPrefillKernel {
                 source: source,
                 header: JANGHPrefillHeaders.nax + codebookHeader + JANGHPrefillSource.loader
                     + JANGHPrefillSource.naxSplitK,
+                ensureRowContiguous: false)
+            kernels[key] = kernel
+        } else {
+            let source = """
+                constexpr int PAD = 32 + 16 / sizeof(\(type));
+                threadgroup \(type) Xs[16 * PAD];
+                threadgroup \(type) Ws[32 * PAD];
+                tq_dense_qmm_steel_splitk<\(type), \(bits)>(
+                    x, wg, sg, yp, meta[0], meta[1], meta[2], meta[3], Xs, Ws,
+                    threadgroup_position_in_grid, simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
+                """
+            kernel = MLXFast.metalKernel(
+                name: "jangh_dense_" + key, inputNames: ["x", "wg", "sg", "meta"], outputNames: ["yp"],
+                source: source,
+                header: JANGHPrefillHeaders.steel + codebookHeader + JANGHPrefillSource.loader
+                    + JANGHPrefillSource.steelSplitK,
                 ensureRowContiguous: false)
             kernels[key] = kernel
         }
@@ -173,7 +220,8 @@ final class JANGHPrefillKernel {
     func projectSorted(
         _ input: MLXArray, packed: MLXArray, scales: MLXArray, indices: MLXArray,
         upPacked: MLXArray? = nil, upScales: MLXArray? = nil,
-        limit: Float? = nil, rotateOutput: Bool = false, backend: Backend? = nil
+        limit: Float? = nil, rotateOutput: Bool = false, backend: Backend? = nil,
+        plan: JANGTPrefillKernel.ExpertTilePlan? = nil
     ) throws -> MLXArray {
         guard input.ndim == 2, input.dim(0) > 0, input.dim(1) > 0,
             input.dim(1).isMultiple(of: 64), [.float16, .bfloat16, .float32].contains(input.dtype),
@@ -201,7 +249,10 @@ final class JANGHPrefillKernel {
         // tiled helper requires device pointers for its index vector.
         let idx = contiguous(indices.size < 8
             ? concatenated([indices, broadcast(indices[(indices.size - 1)...], to: [8 - indices.size])]) : indices)
-        let metadata = MLXArray([Int32(m), Int32(n), Int32(k), Int32(experts)])
+        let planTileRows = selected == .nax ? 64 : 16
+        let activePlan = (experts > 1 && plan?.tileRows == planTileRows) ? plan : nil
+        let metadata = MLXArray([Int32(m), Int32(n), Int32(k), Int32(experts)]
+            + (activePlan.map { [Int32($0.segments)] } ?? []))
         func deviceArray(_ array: MLXArray) -> MLXArray {
             array.size < 8 ? concatenated([array.flattened(), MLXArray.zeros([8 - array.size], dtype: array.dtype)]) : array
         }
@@ -209,13 +260,14 @@ final class JANGHPrefillKernel {
             let inputs = [
                 x, deviceArray(packed), deviceArray(scales), deviceArray(upPacked ?? packed),
                 deviceArray(upScales ?? scales), idx, metadata, MLXArray([limit ?? 0]),
-            ]
+            ] + (activePlan.map { [$0.starts, $0.tiles] } ?? [])
             func run(_ tileRows: Int) -> MLXArray {
                 let threads = tileRows == 16 ? 64 : 128
+                let gridY = (m + tileRows - 1) / tileRows + (activePlan?.segments ?? 0)
                 return kernel(
                     dtype: input.dtype, backend: .nax, fused: upPacked != nil, rotate: rotateOutput,
-                    width: bits, tileRows: tileRows)(
-                        inputs, grid: (((n + 63) / 64) * threads, (m + tileRows - 1) / tileRows, 1),
+                    width: bits, tileRows: tileRows, expertAligned: activePlan != nil)(
+                        inputs, grid: (((n + 63) / 64) * threads, gridY, 1),
                         threadGroup: (threads, 1, 1), outputShapes: [[m, n]],
                         outputDTypes: [input.dtype])[0]
             }
@@ -231,17 +283,40 @@ final class JANGHPrefillKernel {
             }
             return run(64)
         }
+        let gridY = (m + 15) / 16 + (activePlan?.segments ?? 0)
+        if upPacked != nil, Self.steelFusedEnabled {
+            let inputs = [
+                x, deviceArray(packed), deviceArray(scales), deviceArray(upPacked!),
+                deviceArray(upScales!), idx, metadata, MLXArray([limit ?? 0]),
+            ] + (activePlan.map { [$0.starts, $0.tiles] } ?? [])
+            var gate = kernel(
+                dtype: input.dtype, backend: .steel, fused: true, rotate: false,
+                width: bits, tileRows: 16, expertAligned: activePlan != nil)(
+                    inputs, grid: (((n + 31) / 32) * 64, gridY, 1), threadGroup: (64, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [input.dtype])[0]
+            if rotateOutput {
+                gate = try rotation(gate, outputDType: input.dtype)
+            }
+            return gate
+        }
         func single(_ w: MLXArray, _ s: MLXArray, _ width: Int) -> MLXArray {
-            return kernel(dtype: input.dtype, backend: .steel, fused: false, rotate: false, width: width)(
-                [x, deviceArray(w), deviceArray(s), idx, metadata], grid: (((n + 31) / 32) * 64, (m + 15) / 16, 1), threadGroup: (64, 1, 1),
-                outputShapes: [[m, n]], outputDTypes: [input.dtype])[0]
+            let inputs = [
+                x, deviceArray(w), deviceArray(s), deviceArray(w), deviceArray(s),
+                idx, metadata, MLXArray([Float(0)]),
+            ] + (activePlan.map { [$0.starts, $0.tiles] } ?? [])
+            return kernel(
+                dtype: input.dtype, backend: .steel, fused: false, rotate: false,
+                width: width, tileRows: 16, expertAligned: activePlan != nil)(
+                    inputs, grid: (((n + 31) / 32) * 64, gridY, 1), threadGroup: (64, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [input.dtype])[0]
         }
         var gate = single(packed, scales, bits)
         if let upPacked, let upScales {
             var up = single(upPacked, upScales, upBits).asType(.float32)
             gate = gate.asType(.float32)
             if let limit { gate = minimum(gate, limit); up = clip(up, min: -limit, max: limit) }
-            gate = (gate * sigmoid(gate) * up).asType(input.dtype)
+            gate = (activation == .silu ? gate * sigmoid(gate) * up
+                : activation(gate: gate, up: up, limit: 0)).asType(input.dtype)
         }
         if rotateOutput {
             gate = try rotation(gate, outputDType: input.dtype)

@@ -40,7 +40,7 @@ public enum Qwen4ExpFusedAffineMoE {
     private static let glm5NextShape = Shape(
         inputDimensions: 4096, expertDimensions: 2048, routes: 8)
     private static let supportedShapes = [qwen4ExpShape, ornith35Shape, ornith122BShape, glm5NextShape]
-    private static let supportedBits = Set([2, 3, 4, 5, 6])
+    private static let supportedBits = Set([2, 3, 4, 5, 6, 8])
     /// 128 joins 32 and 64 for GLM-5.3, whose 2-bit expert projections are grouped at 128.
     ///
     /// Nothing in either kernel is sized by the group: it appears only as `GROUP_SIZE / VALUES_PER_PACK`
@@ -78,10 +78,16 @@ public enum Qwen4ExpFusedAffineMoE {
             && tiles(shape.inputDimensions, up.bits, up.groupSize)
             && tiles(shape.expertDimensions, down.bits, down.groupSize)
     }
-    /// Decode and native-MTP verification only. A single decode token is one
-    /// row; native MTP verifies the current token plus at most three drafts.
-    /// Larger prompt/prefill batches deliberately stay on the generic path.
-    private static let maximumRows = 4
+    /// Decode and native-MTP verification (up to 4 rows; wider DFlash2 verify blocks
+    /// stay on MLX's batched SwitchGLU where cross-row expert reuse wins on JANG_4M/6M).
+    private static let maximumRows: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE_MAX_ROWS"),
+            let value = Int(raw), value > 0
+        {
+            return value
+        }
+        return 4
+    }()
 
     private static let enabled: Bool = {
         let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE") ?? "1"
@@ -275,7 +281,7 @@ public enum Qwen4ExpFusedAffineMoE {
         defer { reportLock.unlock() }
         guard !didReportConstructionRejection else { return }
         didReportConstructionRejection = true
-        FileHandle.standardError.write(
+        RuntimeDiagnostics.write(
             Data(
                 ("[Qwen4Exp] fused_affine_moe_decode=construction_rejected"
                     + " gate=\(gate.inputDims)x\(gate.outputDims):\(gate.bits)b:g\(gate.groupSize):\(gate.mode):\(gate.weight.dtype):\(gate.scales.dtype):\(String(describing: gate.biases?.dtype))"
@@ -291,7 +297,7 @@ public enum Qwen4ExpFusedAffineMoE {
         defer { reportLock.unlock() }
         guard !didReportInvocationRejection else { return }
         didReportInvocationRejection = true
-        FileHandle.standardError.write(
+        RuntimeDiagnostics.write(
             Data(
                 ("[Qwen4Exp] fused_affine_moe_decode=invocation_rejected"
                     + " input=\(input.shape):\(input.dtype):size\(input.size)"
@@ -315,7 +321,7 @@ public enum Qwen4ExpFusedAffineMoE {
         diag += " affine_metadata=bf16_or_f16 router_scores=bf16_or_f32"
         diag += " accumulator=float32"
         diag += " weighted_down=true\n"
-        FileHandle.standardError.write(Data(diag.utf8))
+        RuntimeDiagnostics.write(Data(diag.utf8))
     }
 
     private static func supports(_ projection: QuantizedSwitchLinear) -> Bool {
@@ -412,11 +418,21 @@ public enum Qwen4ExpFusedAffineMoE {
             // verify enters the same scope; without it a 2-row verify fell back to the generic gather +
             // BF16 sum and differed from AR in the MoE output (Ornith 122B 4M, layer 9).
             // Keep ordinary prefill and other model geometries on their existing routes.
-            let rowLimit =
-                [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
-                    && FlashVerificationScope.usesRowExactVerification(
-                        inputShape: input.shape, site: "moe")
-                ? 8 : maximumRows
+            let isSpeculativeDFlash2 =
+                DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope
+            let isBatchedDecode =
+                input.ndim == 3 && input.dim(0) >= 2 && input.dim(1) == 1
+            let rowLimit: Int
+            if isSpeculativeDFlash2 || isBatchedDecode {
+                rowLimit = max(16, maximumRows)
+            } else if [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
+                && FlashVerificationScope.usesRowExactVerification(
+                    inputShape: input.shape, site: "moe")
+            {
+                rowLimit = 8
+            } else {
+                rowLimit = maximumRows
+            }
             guard input.dtype == .bfloat16,
                 scores.dtype == .bfloat16 || scores.dtype == .float32,
                 rows >= 1, rows <= rowLimit,
@@ -429,6 +445,23 @@ public enum Qwen4ExpFusedAffineMoE {
             else {
                 reportInvocationRejection(input: input, indices: indices, scores: scores)
                 return nil
+            }
+
+            if isSpeculativeDFlash2, rows >= 2,
+                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe"),
+                let grouped = Qwen4ExpGroupedAffineMoE.reduce(
+                    input: input, indices: indices, scores: scores,
+                    gateWeight: gateWeight, gateScales: gateScales, gateBiases: gateBiases,
+                    gateBits: gateUpBits, gateGroupSize: gateGroupSize,
+                    upWeight: upWeight, upScales: upScales, upBiases: upBiases,
+                    upBits: upBits, upGroupSize: upGroupSize,
+                    downWeight: downWeight, downScales: downScales, downBiases: downBiases,
+                    downBits: downBits, downGroupSize: downGroupSize,
+                    inputDim: shape.inputDimensions, expertDim: shape.expertDimensions,
+                    routes: shape.routes, swigluLimit: swigluLimit, limitArray: limitArray)
+            {
+                reportActivation(shape: shape, rows: rows)
+                return grouped
             }
 
             let pairShape =

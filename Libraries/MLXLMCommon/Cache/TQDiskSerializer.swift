@@ -188,7 +188,10 @@ public enum TQDiskSerializer {
             return arr.item(Int32.self)
         }
         guard arr.ndim == 1, arr.dim(0) == 1, arr.dtype == .int32 else { return nil }
-        return arr[0].item(Int32.self)
+        // `MLXArray.item` works directly on any 1-element array without creating
+        // a lazy `arr[0]` slice op that would trigger a synchronous GPU round-trip
+        // for every metadata tag on every cache hit.
+        return arr.item(Int32.self)
     }
 
     private static func dsv4PoolDTypeCode(_ dtype: DType) -> Int32? {
@@ -502,6 +505,43 @@ public enum TQDiskSerializer {
         serializeMambaState(mamba, prefix: "mamba_\(i)", into: &result)
     }
 
+    /// Block-32 symmetric INT8 disk compaction for FP32 SSM/GDN recurrent state slots (`slot > 0`).
+    /// Cuts recurrent SSD footprint ~3.56x (4.0 -> 1.125 B/elem with exact FP32 per-block-32 scales).
+    /// Opt-in via `VMLX_DISK_CACHE_INT8_SSM=1`; deserialization always reads both raw FP32 and INT8.
+    static var int8SSMCompactionEnabled: Bool {
+        ProcessInfo.processInfo.environment["VMLX_DISK_CACHE_INT8_SSM"] == "1"
+    }
+
+    static func quantizeSSMBlock32(_ state: MLXArray) -> (q: MLXArray, scales: MLXArray)? {
+        guard state.dtype == .float32, state.ndim >= 2, state.size >= 4096 else { return nil }
+        let origShape = state.shape
+        let lastDim = origShape[origShape.count - 1]
+        guard lastDim >= 32, lastDim % 32 == 0 else { return nil }
+        let blocks = lastDim / 32
+        let groupedShape = Array(origShape.dropLast()) + [blocks, 32]
+        let grouped = state.reshaped(groupedShape)
+        let maxAbs = MLX.max(MLX.abs(grouped), axis: -1, keepDims: true)
+        let rawScale = maxAbs / Float(127.0)
+        let safeScale = MLX.where(rawScale .> Float(0), rawScale, MLXArray(Float(1.0)))
+        let q = MLX.clip(MLX.round(grouped / safeScale), min: Float(-127.0), max: Float(127.0))
+            .asType(.int8)
+            .reshaped(origShape)
+        let scales = safeScale.squeezed(axis: -1)
+        return (q, scales)
+    }
+
+    static func dequantizeSSMBlock32(q: MLXArray, scales: MLXArray) -> MLXArray? {
+        guard q.dtype == .int8, scales.dtype == .float32, q.ndim >= 2 else { return nil }
+        let origShape = q.shape
+        let lastDim = origShape[origShape.count - 1]
+        guard lastDim >= 32, lastDim % 32 == 0 else { return nil }
+        let expectedScaleShape = Array(origShape.dropLast()) + [lastDim / 32]
+        guard scales.shape == expectedScaleShape else { return nil }
+        let groupedShape = Array(origShape.dropLast()) + [lastDim / 32, 32]
+        return (q.reshaped(groupedShape).asType(.float32) * scales.expandedDimensions(axis: -1))
+            .reshaped(origShape)
+    }
+
     /// An explicit occupancy map preserves nil holes and distinguishes a
     /// missing tensor from an intentionally empty slot. Slot geometry comes
     /// from the cache owner, never the model name or quantization preset.
@@ -509,10 +549,16 @@ public enum TQDiskSerializer {
         _ mamba: MambaCache, prefix: String, into result: inout [String: MLXArray]
     ) {
         guard mamba[0] != nil else { return }
+        let compactSSM = int8SSMCompactionEnabled
         var occupied: [Int32] = []
         for slot in 0..<mamba.persistentSlotCount {
             if let state = mamba[slot] {
-                result["\(prefix)_state\(slot)"] = state
+                if compactSSM, slot > 0, let (q, scales) = quantizeSSMBlock32(state) {
+                    result["\(prefix)_q8_\(slot)"] = q
+                    result["\(prefix)_q8s_\(slot)"] = scales
+                } else {
+                    result["\(prefix)_state\(slot)"] = state
+                }
                 occupied.append(Int32(slot))
             }
         }
@@ -713,7 +759,11 @@ public enum TQDiskSerializer {
         }
 
         result["dsv4_\(i)_keys"] = state[0]
-        result["dsv4_\(i)_values"] = state[1]
+        if dsv4.sharesLocalKeysAndValues {
+            result["__dsv4_\(i)_shared_local__"] = metaInt32(1)
+        } else {
+            result["dsv4_\(i)_values"] = state[1]
+        }
         result["__dsv4_\(i)_meta__"] = MLXArray([
             keep, maxSize, step, offset, idx,
             Int32(dsv4.compressRatio),
@@ -745,16 +795,57 @@ public enum TQDiskSerializer {
             return pool
         }
 
+        // The reader bounds a segment at `maxSegmentRows`. DeepSeek-V4.1 hands
+        // over its contiguous slab as ONE segment of every live row, and its
+        // compress-ratio-1 layers hold one row per token, so past 16K tokens
+        // that segment was written whole and every such record deserialized
+        // as a required miss: each long follow-up turn re-prefilled the whole
+        // prompt. Rows are encoded independently, so splitting is lossless;
+        // the contiguous restore joins the slabs back into one.
+        func boundedSegments(
+            _ segments: [HybridPoolQuantizedSegment]
+        ) -> [HybridPoolQuantizedSegment] {
+            let maxRows = HybridPoolQuantizedSchema.maxSegmentRows
+            return segments.flatMap { segment -> [HybridPoolQuantizedSegment] in
+                guard segment.originalShape.count == 3, segment.rowCount > maxRows else {
+                    return [segment]
+                }
+                return stride(from: 0, to: segment.rowCount, by: maxRows).map { start in
+                    let end = Swift.min(start + maxRows, segment.rowCount)
+                    var shape = segment.originalShape
+                    shape[1] = end - start
+                    return HybridPoolQuantizedSegment(
+                        codes: segment.codes[0..., start ..< end, 0..., 0...],
+                        scales: segment.scales[0..., start ..< end, 0..., 0...],
+                        biases: segment.biases[0..., start ..< end, 0..., 0...],
+                        originalShape: shape,
+                        groupSize: segment.groupSize,
+                        bits: segment.bits,
+                        originalDType: segment.originalDType)
+                }
+            }
+        }
+
         func putQuantizedPool(
             _ stem: String,
             _ segments: [HybridPoolQuantizedSegment]
         ) -> Bool {
+            let segments = boundedSegments(segments)
             result["__\(stem)_qcount__"] = metaInt32(Int32(segments.count))
             for (segmentIndex, segment) in segments.enumerated() {
                 guard segment.originalShape.count == 3,
                       segment.originalShape[1] > 0,
                       segment.groupSize > 0,
-                      segment.bits == 8,
+                      HybridPoolQuantizedSchema.supportedBits.contains(segment.bits),
+                      segment.bits != 4 || segment.groupSize % 2 == 0,
+                      segment.originalShape[2] % segment.groupSize == 0,
+                      segment.codes.dtype == .uint8,
+                      segment.codes.shape == [
+                          segment.originalShape[0], segment.originalShape[1],
+                          segment.originalShape[2] / segment.groupSize,
+                          HybridPoolQuantizedSchema.packedGroupWidth(
+                              groupSize: segment.groupSize, bits: segment.bits),
+                      ],
                       let dtypeCode = dsv4PoolDTypeCode(segment.originalDType)
                 else { return false }
                 let prefix = "\(stem)_q_\(segmentIndex)"
@@ -811,6 +902,21 @@ public enum TQDiskSerializer {
         putOptional("dsv4_\(i)_buf_idx_kv", idxBuf.kv)
         putOptional("dsv4_\(i)_buf_idx_gate", idxBuf.gate)
         result["__dsv4_\(i)_nilmask__"] = MLXArray(nilMask)
+        // DeepSeek-V4.1 only: the Engram n-gram tail that must accompany this
+        // prefix. Written only when present, so 0731 records are unchanged.
+        if let history = dsv4.auxiliaryTokenHistory {
+            result["__dsv4_\(i)_aux_hist_end__"] = metaInt32(Int32(history.endPosition))
+            result["dsv4_\(i)_aux_hist"] = MLXArray(
+                history.tokens.isEmpty ? [Int32(0)] : history.tokens)
+            result["__dsv4_\(i)_aux_hist_count__"] = metaInt32(Int32(history.tokens.count))
+        }
+        // DeepSeek-V4.1 dSpark draft-window tail (speed-only; absent records restore without it).
+        if let tail = dsv4.auxiliaryHiddenTail?.joined() {
+            result["dsv4_\(i)_dspark_tail"] = tail.rows
+            result["__dsv4_\(i)_dspark_tail_start__"] = metaInt32(Int32(tail.start))
+            result["__dsv4_\(i)_dspark_tail_cap__"] = metaInt32(
+                Int32(dsv4.auxiliaryHiddenTail?.capacity ?? tail.rows.dim(0)))
+        }
 
         result[kindKey(for: i)] = kindArray(.deepseekV4)
     }
@@ -977,6 +1083,7 @@ public enum TQDiskSerializer {
     public struct DeepseekV4LayerComponents {
         public let keys: MLXArray
         public let values: MLXArray
+        public let sharesLocalKeysAndValues: Bool
         public let keep: Int
         public let maxSize: Int
         public let step: Int
@@ -996,6 +1103,11 @@ public enum TQDiskSerializer {
         public let bufCompGate: MLXArray?
         public let bufIdxKV: MLXArray?
         public let bufIdxGate: MLXArray?
+        /// DeepSeek-V4.1 Engram n-gram tail (``HybridPoolCache/auxiliaryTokenHistory``).
+        /// Absent for DSV4-0731 records, which never write it.
+        public var auxiliaryTokenHistory: HybridPoolTokenHistory? = nil
+        /// DeepSeek-V4.1 dSpark draft-window tail (``HybridPoolCache/auxiliaryHiddenTail``).
+        public var auxiliaryHiddenTail: HybridPoolHiddenTail? = nil
     }
 
     /// 2026-05-06 (ZAYA1 CCA-attention port):
@@ -1116,6 +1228,20 @@ public enum TQDiskSerializer {
     // MARK: - Deserialize V2
 
     private static func deserializeV2(_ arrays: [String: MLXArray]) -> [IndexedLayerData] {
+        // Batch-evaluate small metadata scalars/headers once so disk-loaded lazy
+        // arrays do not trigger dozens of sequential GPU/IO syncs below. For
+        // already-materialized resident RAM payloads this is a near-zero no-op.
+        var metaArrays: [MLXArray] = []
+        metaArrays.reserveCapacity(arrays.count)
+        for (key, value) in arrays {
+            if key.hasPrefix("__") || key.hasSuffix("_header") {
+                metaArrays.append(value)
+            }
+        }
+        if !metaArrays.isEmpty {
+            MLX.eval(metaArrays)
+        }
+
         // Discover every layer index that has a kind tag.
         var kindsByIndex: [Int: LayerKind] = [:]
         for key in arrays.keys {
@@ -1527,17 +1653,42 @@ public enum TQDiskSerializer {
                   occupied.allSatisfy({ $0 >= 0 && $0 < Int(slotCount) })
             else { return nil }
             states = [:]
+            var expectedKeys = Set<String>()
             for slot in occupied {
-                guard let state = arrays["\(prefix)_state\(slot)"] else { return nil }
-                states[slot] = state
+                let rawKey = "\(prefix)_state\(slot)"
+                let q8Key = "\(prefix)_q8_\(slot)"
+                let q8sKey = "\(prefix)_q8s_\(slot)"
+                if let state = arrays[rawKey] {
+                    guard arrays[q8Key] == nil, arrays[q8sKey] == nil else { return nil }
+                    states[slot] = state
+                    expectedKeys.insert(rawKey)
+                } else if let q = arrays[q8Key], let s = arrays[q8sKey],
+                          let restored = dequantizeSSMBlock32(q: q, scales: s)
+                {
+                    states[slot] = restored
+                    expectedKeys.insert(q8Key)
+                    expectedKeys.insert(q8sKey)
+                } else {
+                    return nil
+                }
             }
-            let payloadKeys = Set(arrays.keys.filter { $0.hasPrefix("\(prefix)_state") })
-            guard payloadKeys == Set(occupied.map { "\(prefix)_state\($0)" }) else { return nil }
+            let payloadKeys = Set(arrays.keys.filter {
+                $0.hasPrefix("\(prefix)_state")
+                    || $0.hasPrefix("\(prefix)_q8_")
+                    || $0.hasPrefix("\(prefix)_q8s_")
+            })
+            guard payloadKeys == expectedKeys else { return nil }
             count = Int(slotCount)
         } else {
             // Legacy records do not describe extended layouts. Restoration
             // permits these only into ordinary one/two-slot cache geometry.
-            if let state1 = arrays["\(prefix)_state1"] { states[1] = state1 }
+            if let state1 = arrays["\(prefix)_state1"] {
+                states[1] = state1
+            } else if let q = arrays["\(prefix)_q8_1"], let s = arrays["\(prefix)_q8s_1"],
+                      let restored = dequantizeSSMBlock32(q: q, scales: s)
+            {
+                states[1] = restored
+            }
             count = nil
         }
         return MambaLayerComponents(
@@ -1638,12 +1789,21 @@ public enum TQDiskSerializer {
         from arrays: [String: MLXArray]
     ) -> DeepseekV4LayerComponents? {
         guard let keys = arrays["dsv4_\(i)_keys"],
-              let values = arrays["dsv4_\(i)_values"],
               let metaArr = arrays["__dsv4_\(i)_meta__"]
         else { return nil }
         guard !metaArr.shape.isEmpty, metaArr.shape[0] == 7 else { return nil }
         let m = metaArr.asArray(Int32.self)
         guard m.count == 7 else { return nil }
+
+        let sharedMarker = arrays["__dsv4_\(i)_shared_local__"]
+        let values: MLXArray
+        if let sharedMarker {
+            guard readMetaInt32(sharedMarker) == 1, arrays["dsv4_\(i)_values"] == nil else { return nil }
+            values = keys.reshaped(keys.shape)
+        } else {
+            guard let stored = arrays["dsv4_\(i)_values"] else { return nil }
+            values = stored
+        }
 
         let nilMask = arrays["__dsv4_\(i)_nilmask__"]?.asArray(Int32.self)
 
@@ -1686,17 +1846,20 @@ public enum TQDiskSerializer {
                       // writers losslessly compact adjacent q8 rows into
                       // bounded 16K slabs so near-1M restore/decode does not
                       // traverse thousands of tiny tensors.
-                      shape[1] <= 16 * 1024,
+                      shape[1] <= HybridPoolQuantizedSchema.maxSegmentRows,
                       shape[2] > 0,
                       groupSize > 0,
                       shape[2] % groupSize == 0,
-                      bits == 8,
+                      HybridPoolQuantizedSchema.supportedBits.contains(bits),
+                      bits != 4 || groupSize % 2 == 0,
                       codes.dtype == .uint8,
                       scales.dtype == .float16,
                       biases.dtype == .float16
                 else { return [] }
                 let groups = shape[2] / groupSize
-                guard codes.shape == [shape[0], shape[1], groups, groupSize],
+                let packed = HybridPoolQuantizedSchema.packedGroupWidth(
+                    groupSize: groupSize, bits: bits)
+                guard codes.shape == [shape[0], shape[1], groups, packed],
                       scales.shape == [shape[0], shape[1], groups, 1],
                       biases.shape == scales.shape
                 else { return [] }
@@ -1722,8 +1885,23 @@ public enum TQDiskSerializer {
            quantizedIdx?.isEmpty == true
         { return nil }
 
-        return DeepseekV4LayerComponents(
-            keys: keys, values: values,
+        var auxiliaryTokenHistory: HybridPoolTokenHistory? = nil
+        if let endArray = arrays["__dsv4_\(i)_aux_hist_end__"],
+           let end = readMetaInt32(endArray),
+           let countArray = arrays["__dsv4_\(i)_aux_hist_count__"],
+           let count = readMetaInt32(countArray),
+           let tokensArray = arrays["dsv4_\(i)_aux_hist"]
+        {
+            let tokens = tokensArray.asType(.int32).asArray(Int32.self)
+            guard count >= 0, Int(count) <= tokens.count, Int(count) <= Int(end) else {
+                return nil
+            }
+            auxiliaryTokenHistory = HybridPoolTokenHistory(
+                endPosition: Int(end), tokens: Array(tokens.prefix(Int(count))))
+        }
+
+        var components = DeepseekV4LayerComponents(
+            keys: keys, values: values, sharesLocalKeysAndValues: sharedMarker != nil,
             keep: Int(m[0]), maxSize: Int(m[1]), step: Int(m[2]),
             offset: Int(m[3]), idx: Int(m[4]),
             compressRatio: Int(m[5]),
@@ -1736,6 +1914,16 @@ public enum TQDiskSerializer {
             bufCompGate: unsentinel("dsv4_\(i)_buf_comp_gate", slot: 3),
             bufIdxKV: unsentinel("dsv4_\(i)_buf_idx_kv", slot: 4),
             bufIdxGate: unsentinel("dsv4_\(i)_buf_idx_gate", slot: 5))
+        components.auxiliaryTokenHistory = auxiliaryTokenHistory
+        if let rows = arrays["dsv4_\(i)_dspark_tail"], rows.ndim == 2, rows.dim(0) > 0,
+           let startArray = arrays["__dsv4_\(i)_dspark_tail_start__"],
+           let start = readMetaInt32(startArray), start >= 0
+        {
+            let cap = arrays["__dsv4_\(i)_dspark_tail_cap__"].flatMap(readMetaInt32).map(Int.init)
+            components.auxiliaryHiddenTail = HybridPoolHiddenTail(
+                capacity: Swift.max(cap ?? rows.dim(0), rows.dim(0)), start: Int(start), rows: rows)
+        }
+        return components
     }
 
     /// 2026-05-06 (ZAYA1 CCA-attention port):

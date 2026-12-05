@@ -434,6 +434,18 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
         // Default-on covers only the family measured to win cold (Qwen3.8 Flash-Next: `measuredFamilyAutoDepth`
         // is set from model_type, never from a path or name). Every other family keeps the opt-in contract.
         if mtp.mode == .familyDefault, status?.measuredFamilyAutoDepth == nil {
+            // This native-head decision does not disable an independently
+            // selected DFlash/Uno drafter. Known missing evidence must not
+            // suggest that changing the mode can create a head or tensors.
+            if let status, !status.hasCompleteMTPArtifact {
+                let absent = !status.bundleHasMTP
+                    && status.configuredLayers == 0 && status.tensorCount == 0
+                return .init(
+                    launchMode: .off, recommendation: nil,
+                    reason: absent
+                        ? "This bundle has no native MTP head or tensors."
+                        : "This bundle has incomplete native MTP head/tensor evidence.")
+            }
             return .init(
                 launchMode: .off, recommendation: nil,
                 reason:
@@ -549,6 +561,21 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
                 drafterPath: URL(fileURLWithPath: selected.path),
                 blockSize: mtp.dflash2BlockSize)
         }
+        // Prefer an explicit bundled `dflash2/` drafter (e.g. IncoAI DFlash 2 attached to an
+        // Inkling-2-Mini bundle) over a native DSpark head when both are present.
+        if let bundledDFlash2 = bundledDedicatedDFlash2Drafter(
+            configData: configData, bundleDirectory: bundleDirectory)
+        {
+            return .dflash2(
+                drafterPath: URL(fileURLWithPath: bundledDFlash2.path),
+                blockSize: mtp.dflash2BlockSize)
+        }
+        // DeepSeek-V4.1 / ERNIE 5.5 / Inkling-2 bundles ship their own dSpark head in `dspark/`
+        // or inline. It is speed-only and exact (greedy and sampled requests), and its wall-clock
+        // governor keeps it at or above AR, so it is on by default; Off turns it off.
+        if let dspark = bundledDSparkDrafter(configData: configData, bundleDirectory: bundleDirectory) {
+            return .dspark(drafterPath: dspark)
+        }
         if let adapter = bundledUnoAdapter(configData: configData, bundleDirectory: bundleDirectory) {
             return .uno(
                 adapterPath: adapter,
@@ -627,6 +654,184 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
             return nil
         }
         return local
+    }
+
+    /// Model types that carry a dSpark head in `dspark/`: DeepSeek-V4.1 (DSV4-0731 has none),
+    /// MiniMax-M3 / M3.1 (a DSpark block drafter, ``miniMaxDSparkModelTypes``), and ERNIE 5.5 Flash
+    /// (a 3-layer DSpark block drafter with `draft-manifest.json`, ``ernie55DSparkModelTypes``).
+    public static let dsparkModelTypes: Set<String> = [
+        "deepseek_v41", "deepseek_v41_text", "minimax_m3", "minimax_m3_vl", "ernie5_5_moe", "hy_v4_flash",
+    ]
+
+    /// MiniMax-M3 / M3.1: `dspark/` holds a block drafter with its own `config.json`
+    /// (`DSparkMiniMaxDraftModel`, as released or pre-quantized) and safetensors.
+    public static let miniMaxDSparkModelTypes: Set<String> = ["minimax_m3", "minimax_m3_vl"]
+
+    /// ERNIE 5.5 Flash: `dspark/` holds a 3-layer block drafter described by `draft-manifest.json`
+    /// plus `draft-head.safetensors` and `draft-layer-{0..N-1}.safetensors`.
+    public static let ernie55DSparkModelTypes: Set<String> = ["ernie5_5_moe"]
+
+    /// Hy4-flash: ships its 5-layer inline DFly2 drafter under `model.dfly_layers.*` in
+    /// `model.safetensors.index.json`.
+    public static let hyV4FlashDFlyModelTypes: Set<String> = ["hy_v4_flash"]
+
+    /// True when `directory` is a Hy4-flash bundle shipping inline `model.dfly_layers.*`.
+    public static func declaresHyV4FlashInlineDFly2Drafter(_ directory: URL) -> Bool {
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        guard let indexData = try? Data(contentsOf: indexURL),
+            let indexJSON = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+            let weightMap = indexJSON["weight_map"] as? [String: String]
+        else { return false }
+        return weightMap["model.dfly_layers.0.input_layernorm.weight"] != nil
+            || weightMap["dfly_layers.0.input_layernorm.weight"] != nil
+    }
+
+    /// True when `directory` holds an ERNIE 5.5 DSpark draft sidecar (`draft-manifest.json`,
+    /// `draft-head.safetensors`, and `draft-layer-0.safetensors`).
+    public static func declaresErnie55DSparkDrafter(_ directory: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.appendingPathComponent("draft-manifest.json").path),
+            fm.fileExists(atPath: directory.appendingPathComponent("draft-head.safetensors").path),
+            fm.fileExists(atPath: directory.appendingPathComponent("draft-layer-0.safetensors").path)
+        else { return false }
+        return true
+    }
+
+    /// True when `directory` is an ERNIE 5.5 MXFP4 bundle that ships its 3-layer DSpark drafter
+    /// inline under `model.mtp.*` in `model.safetensors.index.json` alongside `dspark_block_size` in `config.json`.
+    public static func declaresErnie55InlineDSparkDrafter(_ directory: URL) -> Bool {
+        let configURL = directory.appendingPathComponent("config.json")
+        let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
+        guard let configData = try? Data(contentsOf: configURL),
+            let config = try? JSONSerialization.jsonObject(with: configData) as? [String: Any],
+            (config["model_type"] as? String) == "ernie5_5_moe",
+            config["dspark_block_size"] != nil,
+            let qcfg = config["quantization_config"] as? [String: Any],
+            (qcfg["expert_dtype"] as? String)?.lowercased() == "mxfp4",
+            let indexData = try? Data(contentsOf: indexURL),
+            let indexJSON = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
+            let weightMap = indexJSON["weight_map"] as? [String: String]
+        else { return false }
+        return weightMap["model.mtp.feature_norm.weight"] != nil
+            && weightMap["model.mtp.markov_head.markov_w1.weight"] != nil
+    }
+
+    /// True when `directory/config.json` declares a DSpark drafter (an architecture naming DSpark, or a
+    /// `dspark` projector) and the directory holds its safetensors. The vMLX Python runtime's rule
+    /// (`config_declares_dspark`): a sidecar config that does not declare DSpark is not a DSpark drafter.
+    public static func declaresDSparkDrafter(_ directory: URL) -> Bool {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+            let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        let architectures = (config["architectures"] as? [Any])?.compactMap { $0 as? String } ?? []
+        let projector =
+            ((config["dflash_config"] as? [String: Any])?["projector_type"] ?? config["projector_type"]) as? String
+        guard architectures.contains(where: { $0.lowercased().contains("dspark") })
+            || projector?.lowercased() == "dspark"
+        else { return false }
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return files.contains { $0.hasSuffix(".safetensors") && !$0.hasPrefix("._") }
+    }
+
+    /// The bundle-local `dspark/` head when the bundle's model type carries one and speculation is not
+    /// switched off: DeepSeek-V4.1's `dspark.safetensors`, or a MiniMax-M3 drafter directory whose
+    /// `config.json` declares DSpark. `VMLX_DSV41_DSPARK=0` (and, for MiniMax-M3, the Python runtime's
+    /// `VMLX_DSPARK=0`) can only turn it off.
+    public func bundledDSparkDrafter(
+        configData: Data?, bundleDirectory: URL?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        guard mtp.mode != .off, !DSparkEnvironment.disabled(environment), let bundleDirectory,
+            let configData,
+            let config = try? JSONSerialization.jsonObject(with: configData) as? [String: Any]
+        else { return nil }
+        let text = config["text_config"] as? [String: Any]
+        let types = [config["model_type"], text?["model_type"]].compactMap {
+            ($0 as? String)?.lowercased().replacingOccurrences(of: "-", with: "_")
+        }
+        // Inkling's rnn_hidden drafter loads with the model. The original bundle stores it
+        // separately, and converted bundles can store its parameters in the main shards.
+        if types.contains("inkling2_loop") {
+            guard let mtp = config["mtp_config"] as? [String: Any],
+                (mtp["markov_head_type"] as? String ?? "rnn_hidden") == "rnn_hidden"
+            else { return nil }
+            let separateWeights = FileManager.default.fileExists(
+                atPath: bundleDirectory.appendingPathComponent("mtp.safetensors").path)
+            if separateWeights { return bundleDirectory }
+            // This mixed-bank format ships the inline drafter. Legacy JANGH2
+            // can carry the same tensors before its verifier is qualified.
+            guard let trellis = config["jangt"] as? [String: Any],
+                trellis["code"] as? String == "v2_halfbits",
+                Self.hasInlineInklingDSpark(
+                directory: bundleDirectory, layers: mtp["num_hidden_layers"] as? Int ?? 3)
+            else { return nil }
+            return bundleDirectory
+        }
+        guard types.contains(where: Self.dsparkModelTypes.contains) else { return nil }
+        let local = bundleDirectory.appendingPathComponent("dspark", isDirectory: true)
+        if types.contains(where: Self.miniMaxDSparkModelTypes.contains) {
+            guard !DSparkEnvironment.miniMaxDisabled(environment), Self.declaresDSparkDrafter(local) else {
+                return nil
+            }
+            return local
+        }
+        if types.contains(where: Self.ernie55DSparkModelTypes.contains) {
+            guard !DSparkEnvironment.miniMaxDisabled(environment) else { return nil }
+            if Self.declaresErnie55DSparkDrafter(local) { return local }
+            if Self.declaresErnie55InlineDSparkDrafter(bundleDirectory) { return bundleDirectory }
+            return nil
+        }
+        if types.contains(where: Self.hyV4FlashDFlyModelTypes.contains) {
+            let dflyOff = ["0", "off", "false", "no"].contains(environment["VMLX_DFLY2"]?.lowercased() ?? "")
+            guard !dflyOff, !DSparkEnvironment.miniMaxDisabled(environment),
+                Self.declaresHyV4FlashInlineDFly2Drafter(bundleDirectory)
+            else { return nil }
+            return bundleDirectory
+        }
+        guard
+            FileManager.default.fileExists(
+                atPath: local.appendingPathComponent("dspark.safetensors").path)
+        else { return nil }
+        return local
+    }
+
+    private static func hasInlineInklingDSpark(directory: URL, layers: Int) -> Bool {
+        guard layers > 0, let names = try? MTPBundleInspector.loadableTensorNames(from: directory)
+        else { return false }
+        let tensors = Set(names.filter { $0.hasPrefix("mtp_drafter.") })
+        let head = [
+            "fuse_weight", "mask_embed", "norm.weight", "markov_head.dflare_norm.weight",
+            "markov_head.markov_w1.weight", "markov_head.rnn_proj.weight", "markov_head.rnn_proj.bias",
+            "markov_head.hidden_out.weight", "markov_head.hidden_out.bias",
+        ]
+        let layer = [
+            "dflare_norm", "input_layernorm", "post_attention_layernorm",
+            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+            "self_attn.k_proj_ctx", "self_attn.v_proj_ctx",
+            "self_attn.q_norm", "self_attn.k_norm", "self_attn.k_norm_ctx",
+        ]
+        guard layers <= tensors.count / layer.count,
+            head.allSatisfy({ tensors.contains("mtp_drafter.\($0)") })
+        else { return false }
+        return (0 ..< layers).allSatisfy { index in
+            layer.allSatisfy { tensors.contains("mtp_drafter.layers.\(index).\($0).weight") }
+        }
+    }
+
+    /// The bundle-local `dflash2/` drafter ONLY (excluding `dspark/`), when it fits and
+    /// speculation is not switched off. Checked before `bundledDSparkDrafter` so a dedicated
+    /// DFlash 2 drafter (e.g. `incoai/Inkling-2-Mini-DFlash2` attached under `dflash2/`) is
+    /// preferred over an inline/native DSpark head when both are present.
+    public func bundledDedicatedDFlash2Drafter(
+        configData: Data?, bundleDirectory: URL?
+    ) -> VMLXDFlash2DrafterInfo? {
+        guard mtp.mode != .off, let bundleDirectory else { return nil }
+        let local = bundleDirectory.appendingPathComponent("dflash2", isDirectory: true)
+        guard let info = VMLXDFlash2DrafterInfo.read(at: local),
+            info.mismatchReason(configData: configData) == nil
+        else { return nil }
+        return info
     }
 
     /// The bundle-local `dflash2/` drafter when it fits and speculation is not switched off.
@@ -1086,6 +1291,8 @@ public struct VMLXServerRuntimeSettings: Codable, Sendable, Equatable {
             longPromptMultiplier: cache.longPromptMultiplier)
         // Serving: the end of a turn or tool call never waits for SSD writes (see DiskCache).
         config.diskWriteBehind = true
+        // Serving: SSD only by default; VMLX_RESIDENT_CACHE_GB keeps entries resident in RAM too.
+        config.residentEntryBytes = CacheCoordinatorConfig.servingResidentEntryBytes
         return config
     }
 

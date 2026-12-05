@@ -32,13 +32,13 @@ func foundationCompatibleTokenizerRegex(_ pattern: String) -> String {
 }
 
 enum StringSplitPattern {
-    case regexp(regexp: String)
+    case regexp(regexp: NSRegularExpression)
     case string(pattern: String)
 
     func split(_ text: String, invert: Bool = true) -> [String] {
         switch self {
         case let .regexp(regexp):
-            text.split(by: regexp, includeSeparators: true)
+            text.splitPreservingMatches(using: regexp)
         case let .string(substring):
             text.split(by: substring, options: [], includeSeparators: !invert)
         }
@@ -49,7 +49,11 @@ enum StringSplitPattern {
             return .string(pattern: pattern)
         }
         if let pattern = config.pattern.Regex.string() {
-            return .regexp(regexp: foundationCompatibleTokenizerRegex(pattern))
+            // ICU rejects an empty pattern; an empty noncapturing group has
+            // the same zero-width split semantics as the serialized regex.
+            let pattern = pattern.isEmpty ? "(?:)" : foundationCompatibleTokenizerRegex(pattern)
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return .regexp(regexp: regex)
         }
         return nil
     }
@@ -63,6 +67,48 @@ enum SplitDelimiterBehavior {
 }
 
 extension String {
+    /// Keep whole regex matches, including their original scalar boundaries.
+    /// `String.range(..., .regularExpression)` can use grapheme-cluster matching
+    /// on newer platforms, changing CR/LF, tab and combining-mark boundaries
+    /// compared with the tokenizer's serialized regex. Compile once per
+    /// pre-tokenizer and enumerate matches instead of recompiling for every piece.
+    /// Capture groups must not replace the whole match here.
+    func splitPreservingMatches(using regex: NSRegularExpression) -> [String] {
+        guard !isEmpty else { return [] }
+        let utf16View = self.utf16
+        let scalars = self.unicodeScalars
+        let totalUTF16 = utf16View.count
+        var result: [String] = []
+        result.reserveCapacity(max(8, totalUTF16 / 4))
+        var utf16Cursor = utf16View.startIndex
+        var utf16Offset = 0
+        var lastEnd = scalars.startIndex
+        regex.enumerateMatches(in: self, options: [], range: NSRange(location: 0, length: totalUTF16)) { match, _, _ in
+            guard let nsRange = match?.range, nsRange.location != NSNotFound else { return }
+            let loc = nsRange.location
+            let len = nsRange.length
+            guard loc >= utf16Offset else { return }
+            let matchStartUTF16 = utf16View.index(utf16Cursor, offsetBy: loc - utf16Offset)
+            let matchEndUTF16 = utf16View.index(matchStartUTF16, offsetBy: len)
+            utf16Cursor = matchEndUTF16
+            utf16Offset = loc + len
+            guard let lower = matchStartUTF16.samePosition(in: scalars),
+                  let upper = matchEndUTF16.samePosition(in: scalars)
+            else { return }
+            if lastEnd < lower {
+                result.append(String(scalars[lastEnd..<lower]))
+            }
+            if lower < upper {
+                result.append(String(scalars[lower..<upper]))
+            }
+            lastEnd = upper
+        }
+        if lastEnd < scalars.endIndex {
+            result.append(String(scalars[lastEnd..<scalars.endIndex]))
+        }
+        return result
+    }
+
     func ranges(of string: String, options: CompareOptions = .regularExpression) -> [Range<Index>] {
         var result: [Range<Index>] = []
         var start = startIndex
