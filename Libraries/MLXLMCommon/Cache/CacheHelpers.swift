@@ -68,12 +68,13 @@ func storeCapturedHybridBoundary(
     kvBits: Int? = nil,
     kvMode: KVQuantizationMode,
     kvGroupSize: Int,
-    quantizedKVStart: Int
+    quantizedKVStart: Int,
+    dflash2Context: DFlash2PrefixContext? = nil
 ) -> Bool {
     guard ProcessInfo.processInfo.environment["VMLX_STRIP_BOUNDARY_EARLY_SPILL"] != "0",
           !Task.isCancelled,
-          coordinator.diskCache != nil,
-          coordinator.pagedCache == nil,
+          coordinator.diskCache != nil || coordinator.usesExactBoundaryResidentRAMTier,
+          !coordinator.usesPagedTier,
           coordinator.isHybrid,
           !tokens.isEmpty,
           !snapshot.isEmpty,
@@ -93,7 +94,8 @@ func storeCapturedHybridBoundary(
         kvMode: kvMode)
     coordinator.storeAfterGeneration(
         promptTokens: tokens, perLayerData: [], ssmStates: states, cache: diskCache,
-        mediaSalt: mediaSalt, chainId: chainId, isResumeBoundary: true)
+        mediaSalt: mediaSalt, chainId: chainId, isResumeBoundary: true,
+        dflash2Context: dflash2Context)
     return coordinator.hasValidatedDiskEntry(tokens: tokens, mediaSalt: mediaSalt)
 }
 
@@ -148,14 +150,20 @@ func makeDiskStoreCache(
 /// companion-state proof before a lossy prompt-boundary record is eligible.
 func selectivePromptBoundaryDiskKVMode(
     cache: [any KVCache],
-    requested: KVQuantizationMode
+    requested: KVQuantizationMode,
+    compressForResidentRAM: Bool = false
 ) -> KVQuantizationMode {
-    guard case .turboQuant(let keyBits, let valueBits) = requested,
-          keyBits >= 4,
-          valueBits >= 4,
-          cache.contains(where: { $0 is ZayaCCACache })
-    else { return .none }
-    return requested
+    switch requested {
+    case .fp8:
+        return compressForResidentRAM ? .fp8 : .none
+    case .turboQuant(let keyBits, let valueBits):
+        if cache.contains(where: { $0 is ZayaCCACache }) {
+            return (keyBits >= 4 && valueBits >= 4) ? requested : .none
+        }
+        return compressForResidentRAM ? requested : .none
+    case .none, .affine:
+        return .none
+    }
 }
 
 /// A sub-4-bit encoded ZAYA cache is valid for the live decode path, but is not
@@ -263,9 +271,9 @@ public func validateRestoredCacheBoundary(
             + "matched=\(matchedTokens) restored=\(restoredTokens) offsets=\(unique)"
         // Always visible: a refused restore is the difference between one
         // extra prefill and a whole corrupted continuation.
-        FileHandle.standardError.write(Data((message + "\n").utf8))
+        RuntimeDiagnostics.write(Data((message + "\n").utf8))
     } else if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] != nil {
-        FileHandle.standardError.write(Data(
+        RuntimeDiagnostics.write(Data(
             "[vmlx][cache/restore] ACCEPTED detail=\(detail) boundary=\(matchedTokens) layers=\(cache.count)\n".utf8))
     }
     return consistent
@@ -305,6 +313,20 @@ public func cacheContainsPathDependentState(_ cache: [any KVCache]) -> Bool {
 /// (`CacheRestorePolicy.freshRequiredToolSelection`) skips disk restore only for disk-backed topologies WITHOUT this
 /// property; plain KV keeps its normal reuse under the same policy.
 public protocol ExactPrefixRestoreCache {}
+
+/// A model whose chat template renders an assistant tool-call turn back to the tokens the model generated (reasoning,
+/// content and the call), so that turn may store a post-answer boundary and the next request restores past everything
+/// the model just generated instead of re-prefilling it. Fetch still requires an exact token prefix, so a call rendered
+/// differently falls back to the prompt boundary at the cost of one unused entry.
+public protocol ToolCallTurnBoundaryModel {}
+
+/// A ``ToolCallTurnBoundaryModel`` whose template closes a tool-call turn with a stop token (Inkling:
+/// `…<|end_message|><|content_model_end_sampling|>`). That token is history, so when the decode pipeline
+/// forwarded exactly it past the call, the post-answer boundary keeps it instead of trimming the row —
+/// which a recurrent / conv-state layer cannot do, and which would otherwise skip the store.
+public protocol ToolCallTurnStopTokenModel: ToolCallTurnBoundaryModel {
+    var toolCallTurnStopTokenIds: Set<Int> { get }
+}
 
 /// True when every layer is either an ordinary (not disk-backed) cache or an ``ExactPrefixRestoreCache``.
 public func cacheRestoreIsExactPrefix(_ cache: [any KVCache]) -> Bool {
@@ -642,8 +664,12 @@ public func restoreLayerData(
         if let simple = cache[cacheLayerIdx] as? KVCacheSimple {
             simple.state = [restoredKeys, restoredValues]
         } else if let quantizedCache = cache[cacheLayerIdx] as? QuantizedKVCache {
-            let qKeys = quantized(restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
-            let qValues = quantized(restoredValues, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+            let qKeys = quantized(
+                restoredKeys, groupSize: quantizedCache.groupSize,
+                bits: quantizedCache.bits, mode: quantizedCache.mode)
+            let qValues = quantized(
+                restoredValues, groupSize: quantizedCache.groupSize,
+                bits: quantizedCache.bits, mode: quantizedCache.mode)
             var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
             if let biases = qKeys.biases { stateArrays.append(biases) }
             stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
@@ -669,8 +695,12 @@ public func restoreLayerData(
                     break
                 }
                 if let quantizedCache = cacheList[i] as? QuantizedKVCache {
-                    let qKeys = quantized(restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
-                    let qValues = quantized(restoredValues, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+                    let qKeys = quantized(
+                        restoredKeys, groupSize: quantizedCache.groupSize,
+                        bits: quantizedCache.bits, mode: quantizedCache.mode)
+                    let qValues = quantized(
+                        restoredValues, groupSize: quantizedCache.groupSize,
+                        bits: quantizedCache.bits, mode: quantizedCache.mode)
                     var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
                     if let biases = qKeys.biases { stateArrays.append(biases) }
                     stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
@@ -912,19 +942,14 @@ public func restoreFromDiskArrays(
     if version < 2, arrays.keys.contains(where: { $0.hasPrefix("__layer_kind_") }) {
         return 0
     }
-    if requirePromptBoundary {
-        var staged = cache.map { $0.copy() }
-        let restored = version >= 2
-            ? restoreFromV2Arrays(arrays, into: &staged)
-            : restoreFromLegacyArrays(arrays, into: staged)
-        guard restored > 0 else { return 0 }
-    }
-    // Keep object identity for callers that retain references to individual
-    // layers (including CacheList children). The staged pass has validated
-    // the entire payload for generation. Low-level snapshot users can still
-    // round-trip valid zero-offset state without claiming a prompt-cache hit.
     if version >= 2 {
-        return restoreFromV2Arrays(arrays, into: &cache)
+        return restoreFromV2Arrays(
+            arrays, into: &cache, requirePromptBoundary: requirePromptBoundary)
+    }
+    if requirePromptBoundary {
+        let staged = cache.map { $0.copy() }
+        let restored = restoreFromLegacyArrays(arrays, into: staged)
+        guard restored > 0 else { return 0 }
     }
     return restoreFromLegacyArrays(arrays, into: cache)
 }
@@ -937,7 +962,8 @@ public func restoreFromDiskArrays(
 @discardableResult
 private func restoreFromV2Arrays(
     _ arrays: [String: MLXArray],
-    into cache: inout [any KVCache]
+    into cache: inout [any KVCache],
+    requirePromptBoundary: Bool = false
 ) -> Int {
     let preserveStandardKVStorageDType: Bool
     if let marker = arrays[TQDiskSerializer.preserveStandardKVStorageDTypeKey] {
@@ -975,6 +1001,8 @@ private func restoreFromV2Arrays(
     var zayaBoundary: Int?
     var validatedDeepseekV4Indices = Set<Int>()
     var deepseekV4Boundary: Int?
+    var preflightTokens = 0
+    var needsStagedPreflight = false
     for entry in indexed {
         guard entry.index < cache.count else {
             if case .deepseekV4 = entry.data { return 0 }
@@ -990,12 +1018,26 @@ private func restoreFromV2Arrays(
             }
         }
         switch entry.data {
+        case .standard(let kv):
+            guard kv.keys.shape.count >= 3, kv.values.shape.count >= 3,
+                !(cache[entry.index] is QSAKVCache)
+            else { return 0 }
+            if preflightTokens == 0 { preflightTokens = kv.keys.dim(2) }
+            if !(cache[entry.index] is KVCacheSimple) { needsStagedPreflight = true }
         case .qsaKV(let component):
             guard let qsa = cache[entry.index] as? QSAKVCache,
-                  !qsa.requiresMediaPositionOffset || component.mediaPositionOffset != nil
+                  !qsa.requiresMediaPositionOffset || component.mediaPositionOffset != nil,
+                  component.keys.shape.count >= 3, component.values.shape.count >= 3,
+                  component.indexerKeys.shape.count >= 3,
+                  component.indexerKeys.dim(1) == component.keys.dim(2)
             else { return 0 }
-        case .mamba, .cacheList:
+            if preflightTokens == 0 { preflightTokens = component.keys.dim(2) }
+        case .mamba(let comp):
             guard canRestoreMambaRecords(entry.data, into: cache[entry.index]) else { return 0 }
+            if preflightTokens == 0 { preflightTokens = comp.offset }
+        case .cacheList:
+            guard canRestoreMambaRecords(entry.data, into: cache[entry.index]) else { return 0 }
+            needsStagedPreflight = true
         case .qkv(let comp):
             // Quantized-KV layers share the atomic contract: a record whose
             // group size / bit width no longer matches the runtime cache (or
@@ -1004,6 +1046,7 @@ private func restoreFromV2Arrays(
             // layers, so skipping just this layer would report a "hit" that
             // leaves it empty.
             guard canRestoreQKVLayer(comp, into: cache[entry.index]) else { return 0 }
+            if preflightTokens == 0 { preflightTokens = comp.offset }
         case .deepseekV4(let comp):
             let staged = cache[entry.index].copy()
             guard canRestoreDeepseekV4Layer(comp, into: staged),
@@ -1013,6 +1056,7 @@ private func restoreFromV2Arrays(
                 return 0
             }
             deepseekV4Boundary = comp.offset
+            if preflightTokens == 0 { preflightTokens = comp.offset }
             validatedDeepseekV4Indices.insert(entry.index)
         case .zayaCCA(let comp):
             let staged = cache[entry.index].copy()
@@ -1023,6 +1067,7 @@ private func restoreFromV2Arrays(
                 return 0
             }
             zayaBoundary = comp.offset
+            if preflightTokens == 0 { preflightTokens = comp.offset }
             validatedZayaIndices.insert(entry.index)
         case .zayaCCATQ(let comp):
             let staged = cache[entry.index].copy()
@@ -1033,11 +1078,23 @@ private func restoreFromV2Arrays(
                 return 0
             }
             zayaBoundary = comp.tq.offset
+            if preflightTokens == 0 { preflightTokens = comp.tq.offset }
             validatedZayaIndices.insert(entry.index)
         case .requiredMiss:
             return 0
-        default:
+        case .skip:
             break
+        default:
+            needsStagedPreflight = true
+        }
+    }
+    if requirePromptBoundary {
+        if needsStagedPreflight {
+            var staged = cache.map { $0.copy() }
+            let ok = restoreFromV2Arrays(arrays, into: &staged, requirePromptBoundary: false)
+            guard ok > 0 else { return 0 }
+        } else if preflightTokens <= 0 {
+            return 0
         }
     }
 
@@ -1061,7 +1118,7 @@ private func restoreFromV2Arrays(
             // the caller re-prefills instead of fatal-trapping. Belt &
             // suspenders on top of v2 layer-kind tagging.
             guard keys.shape.count >= 3, values.shape.count >= 3 else {
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     "[disk cache] restore SKIPPED: layer \(i) has incompatible shape (k=\(keys.shape) v=\(values.shape)). Need >= 3D. Falling back to fresh prefill.\n".utf8))
                 return 0
             }
@@ -1072,14 +1129,14 @@ private func restoreFromV2Arrays(
             // record predates the `.qsaKV` kind — refuse the whole entry
             // (one re-prefill) instead of diverging.
             guard !(cache[i] is QSAKVCache) else {
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     "[disk cache] restore SKIPPED: layer \(i) is a QSA layer but the stored record has no indexer lane (pre-qsaKV entry). Falling back to fresh prefill.\n".utf8))
                 return 0
             }
             if totalTokens == 0 {
                 totalTokens = keys.dim(2)
             }
-            restoreKVLayer(keys: keys, values: values, into: cache[i])
+            guard restoreKVLayer(keys: keys, values: values, into: cache[i]) else { return 0 }
 
         case .qsaKV(let comp):
             var keys = comp.keys
@@ -1095,12 +1152,12 @@ private func restoreFromV2Arrays(
             guard keys.shape.count >= 3, values.shape.count >= 3,
                 indexer.shape.count >= 3
             else {
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     "[disk cache] restore SKIPPED: QSA layer \(i) has incompatible shape (k=\(keys.shape) v=\(values.shape) idx=\(indexer.shape)). Falling back to fresh prefill.\n".utf8))
                 return 0
             }
             guard let qsa = cache[i] as? QSAKVCache else {
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     "[disk cache] restore SKIPPED: stored QSA record for layer \(i) but the live cache is \(type(of: cache[i])). Falling back to fresh prefill.\n".utf8))
                 return 0
             }
@@ -1108,7 +1165,7 @@ private func restoreFromV2Arrays(
             // `state`'s setter derives offset from keys, and a shorter lane
             // would recreate the divergence this record exists to prevent.
             guard indexer.dim(1) == keys.dim(2) else {
-                FileHandle.standardError.write(Data(
+                RuntimeDiagnostics.write(Data(
                     "[disk cache] restore SKIPPED: QSA layer \(i) indexer lane length \(indexer.dim(1)) != KV offset \(keys.dim(2)). Falling back to fresh prefill.\n".utf8))
                 return 0
             }
@@ -1180,7 +1237,7 @@ private func restoreFromV2Arrays(
             // SLIDING-1 (2026-04-15): closes the central skip in
             // CacheCoordinator.swift that previously dropped Gemma4 SWA,
             // Mistral4-with-maxKVSize, MiMoV2Flash, BaichuanM1.
-            restoreRotatingLayer(comp, into: cache[i])
+            guard restoreRotatingLayer(comp, into: cache[i]) else { return 0 }
             if totalTokens == 0 {
                 totalTokens = comp.offset
             }
@@ -1244,7 +1301,7 @@ private func restoreFromV2Arrays(
                     if totalTokens == 0 {
                         totalTokens = keys.dim(2)
                     }
-                    restoreKVLayer(keys: keys, values: values, into: list[subIndex])
+                    guard restoreKVLayer(keys: keys, values: values, into: list[subIndex]) else { return 0 }
 
                 case .mamba(let comp):
                     guard restoreMambaLayer(comp, into: list[subIndex])
@@ -1252,7 +1309,7 @@ private func restoreFromV2Arrays(
                     if totalTokens == 0 { totalTokens = comp.offset }
 
                 case .rotating(let comp):
-                    restoreRotatingLayer(comp, into: list[subIndex])
+                    guard restoreRotatingLayer(comp, into: list[subIndex]) else { return 0 }
                     if totalTokens == 0 {
                         totalTokens = comp.offset
                     }
@@ -1377,7 +1434,7 @@ private func restoreFromLegacyArrays(
             totalTokens = restoredKeys.dim(2)
         }
 
-        restoreKVLayer(keys: restoredKeys, values: restoredValues, into: cache[cacheLayerIdx])
+        guard restoreKVLayer(keys: restoredKeys, values: restoredValues, into: cache[cacheLayerIdx]) else { return 0 }
     }
 
     return totalTokens
@@ -1386,11 +1443,15 @@ private func restoreFromLegacyArrays(
 /// Helper: restore a pair of KV tensors into whatever KV-bearing cache
 /// class `layer` happens to be. Mirrors the behavior of the original
 /// legacy path but factored out so both v1 and v2 restores share it.
+/// Seats a plain K/V record. Returns false (and leaves the layer untouched) when the target cannot hold it as the
+/// full history from position 0: the caller refuses the whole entry and re-prefills instead of restoring a layer
+/// that silently kept nothing.
+@discardableResult
 private func restoreKVLayer(
     keys restoredKeys: MLXArray,
     values restoredValues: MLXArray,
     into layer: any KVCache
-) {
+) -> Bool {
     if layer is QSAKVCache {
         // A 2-array seat into a QSA cache erases the indexer lane and
         // diverges the sparse selector (osaurus#2525). The v2 `.standard`
@@ -1398,57 +1459,67 @@ private func restoreKVLayer(
         // entries predate qwen4_exp and CacheList never wraps QSA, so this
         // is a defense-in-depth backstop for future call sites. Loud no-op:
         // the layer stays empty rather than becoming inconsistent.
-        FileHandle.standardError.write(Data(
+        RuntimeDiagnostics.write(Data(
             "[disk cache] restoreKVLayer REFUSED: 2-array record for a QSAKVCache (would drop the indexer lane).\n".utf8))
-        return
+        return false
     }
     if let simple = layer as? KVCacheSimple {
         simple.state = [restoredKeys, restoredValues]
+        return true
     } else if let quantizedCache = layer as? QuantizedKVCache {
         let qKeys = quantized(
-            restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+            restoredKeys, groupSize: quantizedCache.groupSize,
+            bits: quantizedCache.bits, mode: quantizedCache.mode)
         let qValues = quantized(
-            restoredValues, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+            restoredValues, groupSize: quantizedCache.groupSize,
+            bits: quantizedCache.bits, mode: quantizedCache.mode)
         var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
         if let biases = qKeys.biases { stateArrays.append(biases) }
         stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
         if let biases = qValues.biases { stateArrays.append(biases) }
         quantizedCache.state = stateArrays
         quantizedCache.offset = restoredKeys.dim(2)
+        return true
     } else if let tq = layer as? TurboQuantKVCache {
         // Same restoreFromDecodedKV path as paged-cache restore — avoid
         // compounding quantization on cross-turn round trips.
         tq.restoreFromDecodedKV(
             keys: restoredKeys, values: restoredValues,
             sourceOffset: restoredKeys.dim(2))
+        return true
     } else if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let simple = cacheList[i] as? KVCacheSimple {
                 simple.state = [restoredKeys, restoredValues]
-                return
+                return true
             }
             if let quantizedCache = cacheList[i] as? QuantizedKVCache {
                 let qKeys = quantized(
-                    restoredKeys, groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+                    restoredKeys, groupSize: quantizedCache.groupSize,
+                    bits: quantizedCache.bits, mode: quantizedCache.mode)
                 let qValues = quantized(
                     restoredValues,
-                    groupSize: quantizedCache.groupSize, bits: quantizedCache.bits)
+                    groupSize: quantizedCache.groupSize,
+                    bits: quantizedCache.bits, mode: quantizedCache.mode)
                 var stateArrays: [MLXArray] = [qKeys.wq, qKeys.scales]
                 if let biases = qKeys.biases { stateArrays.append(biases) }
                 stateArrays.append(contentsOf: [qValues.wq, qValues.scales])
                 if let biases = qValues.biases { stateArrays.append(biases) }
                 quantizedCache.state = stateArrays
                 quantizedCache.offset = restoredKeys.dim(2)
-                return
+                return true
             }
             if let tq = cacheList[i] as? TurboQuantKVCache {
                 tq.restoreFromDecodedKV(
                     keys: restoredKeys, values: restoredValues,
                     sourceOffset: restoredKeys.dim(2))
-                return
+                return true
             }
         }
     }
+    RuntimeDiagnostics.write(Data(
+        "[disk cache] restoreKVLayer REFUSED: 2-array record for a \(type(of: layer)) layer.\n".utf8))
+    return false
 }
 
 /// Helper: restore quantized-KV state into a `QuantizedKVCache` layer.
@@ -1464,13 +1535,13 @@ private func canRestoreQKVLayer(
     into layer: any KVCache
 ) -> Bool {
     if let qkv = layer as? QuantizedKVCache {
-        return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits
+        return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == comp.mode
     }
     if layer is KVCacheSimple { return true }
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
-                return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits
+                return qkv.groupSize == comp.groupSize && qkv.bits == comp.bits && qkv.mode == comp.mode
             }
             if cacheList[i] is KVCacheSimple { return true }
         }
@@ -1483,13 +1554,15 @@ private func restoreQKVLayer(
     into layer: inout any KVCache
 ) -> Bool {
     if let qkv = layer as? QuantizedKVCache {
-        guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits else { return false }
+        guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == comp.mode else {
+            return false
+        }
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
         return true
     }
     if layer is KVCacheSimple {
-        let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits)
+        let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
         qkv.state = comp.stateArrays
         qkv.offset = comp.offset
         layer = qkv
@@ -1498,7 +1571,7 @@ private func restoreQKVLayer(
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let qkv = cacheList[i] as? QuantizedKVCache {
-                guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits else {
+                guard qkv.groupSize == comp.groupSize, qkv.bits == comp.bits, qkv.mode == comp.mode else {
                     return false
                 }
                 qkv.state = comp.stateArrays
@@ -1506,7 +1579,7 @@ private func restoreQKVLayer(
                 return true
             }
             if cacheList[i] is KVCacheSimple {
-                let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits)
+                let qkv = QuantizedKVCache(groupSize: comp.groupSize, bits: comp.bits, mode: comp.mode)
                 qkv.state = comp.stateArrays
                 qkv.offset = comp.offset
                 cacheList.caches[i] = qkv
@@ -1600,12 +1673,25 @@ private func makeTurboQuantLayer(
 /// via `metaState = [keep, maxSize, step, offset, idx]` so generation
 /// continues at exactly the same idx pointer. Silently no-ops on type
 /// mismatch — caller falls back to re-prefill on this layer.
+@discardableResult
 private func restoreRotatingLayer(
     _ comp: TQDiskSerializer.RotatingLayerComponents,
     into layer: any KVCache
-) {
-    func apply(_ rot: RotatingKVCache) {
-        rot.state = [comp.keys, comp.values]
+) -> Bool {
+    func apply(_ rot: RotatingKVCache) -> Bool {
+        guard comp.keys.ndim == 4, comp.values.ndim == 4,
+            comp.keys.dim(0) == comp.values.dim(0),
+            comp.keys.dim(1) == comp.values.dim(1),
+            comp.keys.dim(2) == comp.values.dim(2),
+            comp.maxSize > 0, comp.maxSize == rot.maxCacheSize,
+            comp.step > 0,
+            comp.keep >= 0, comp.keep < comp.maxSize,
+            comp.offset > 0,
+            comp.idx >= 0, comp.idx <= comp.keys.dim(2),
+            comp.offset < comp.keys.dim(2) ? comp.idx == comp.offset : (comp.idx >= comp.keep || comp.idx == 0)
+        else { return false }
+        // Isolate mutable wrappers; slices retain copy-on-write storage.
+        rot.state = [comp.keys[0...], comp.values[0...]]
         rot.metaState = [
             String(comp.keep),
             String(comp.maxSize),
@@ -1613,30 +1699,28 @@ private func restoreRotatingLayer(
             String(comp.offset),
             String(comp.idx),
         ]
+        return true
     }
     if let rot = layer as? RotatingKVCache {
-        apply(rot)
-        return
+        return apply(rot)
     }
     // Composite cache that wraps a RotatingKVCache (e.g. DeepseekV4Cache).
     // Restores the inner rotating state; the wrapper's ephemeral buffer
     // state is cleared and will be repopulated on the next prefill.
     if let wrapper = layer as? RotatingKVCacheWrapper {
-        apply(wrapper.rotating)
-        return
+        return apply(wrapper.rotating)
     }
     if let cacheList = layer as? CacheList {
         for i in 0..<cacheList.count {
             if let rot = cacheList[i] as? RotatingKVCache {
-                apply(rot)
-                return
+                return apply(rot)
             }
             if let wrapper = cacheList[i] as? RotatingKVCacheWrapper {
-                apply(wrapper.rotating)
-                return
+                return apply(wrapper.rotating)
             }
         }
     }
+    return false
 }
 
 /// 2026-05-04 (DSV4 SWA/CSA/HSA correctness pass):
@@ -1649,6 +1733,7 @@ private func canRestoreDeepseekV4Layer(
     into layer: any KVCache
 ) -> Bool {
     guard let hybrid = layer as? HybridPoolCache,
+          !comp.sharesLocalKeysAndValues || hybrid.sharesLocalKeysAndValues,
           hybrid.compressRatio == comp.compressRatio,
           hybrid.slidingWindow == comp.slidingWindow,
           comp.keys.ndim >= 3,
@@ -1665,7 +1750,20 @@ private func canRestoreDeepseekV4Layer(
     guard validPool(comp.poolComp), validPool(comp.poolIdx) else { return false }
 
     if comp.quantizedPoolComp != nil || comp.quantizedPoolIdx != nil {
-        guard layer is QuantizedHybridPoolCache else { return false }
+        guard let quantized = layer as? QuantizedHybridPoolCache else { return false }
+        // A record encoded at another width (e.g. 8-bit DSV4-0731 pools into a
+        // 4-bit DeepSeek-V4.1 cache) is refused rather than mixed.
+        let bits = quantized.hybridPoolQuantizationBits
+        let segments = (comp.quantizedPoolComp ?? []) + (comp.quantizedPoolIdx ?? [])
+        guard segments.allSatisfy({ $0.bits == bits }) else { return false }
+    }
+    // DeepSeek-V4.1: a prefix is only reusable with the Engram n-gram tail
+    // that ends exactly at its offset. Refuse (re-prefill) rather than let
+    // the suffix hash against a guessed/padded history.
+    if hybrid.requiresAuxiliaryTokenHistory, comp.offset > 0 {
+        guard let history = comp.auxiliaryTokenHistory,
+              history.endPosition == comp.offset
+        else { return false }
     }
     return true
 }
@@ -1705,6 +1803,14 @@ private func restoreDeepseekV4Layer(
         hybrid.setHybridBuffers(
             branch: .indexer,
             kv: comp.bufIdxKV, gate: comp.bufIdxGate)
+        if hybrid.requiresAuxiliaryTokenHistory || comp.auxiliaryTokenHistory != nil {
+            var mutable = hybrid
+            mutable.auxiliaryTokenHistory = comp.auxiliaryTokenHistory
+        }
+        // dSpark draft-window tail: kept only when it ends exactly at the restored offset.
+        var mutable = hybrid
+        mutable.auxiliaryHiddenTail =
+            comp.auxiliaryHiddenTail?.endPosition == comp.offset ? comp.auxiliaryHiddenTail : nil
         return true
     }
     return apply(hybrid)
@@ -1837,12 +1943,20 @@ private func restoreMambaLayer(
     // Restore by index: compactMap would shift an occupied slot across a nil
     // hole. Also clear scratch left over from a previous verify request.
     for slot in 0..<mamba.slotCount {
-        // ArraysCache updates occupied wrappers in place. Adopting the disk
-        // dictionary's wrapper lets one continuation mutate the source and
-        // sibling restores. Own the recurrent state just as cache.copy() does.
-        mamba[slot] = comp.occupiedStates[slot].map(ownedStateCopy)
+        // ArraysCache updates occupied Swift wrappers in place via `_updateInternal`.
+        // MambaCache slots are always replaced as whole arrays (never in-place slice-mutated),
+        // so a distinct Swift handle (`reshaped(shape)`) isolates the disk/resident dictionary
+        // without launching 60-120 GPU `x * 1` memcpy kernels over ~65 MB of FP32 GDN states.
+        mamba[slot] = comp.occupiedStates[slot].map { $0.reshaped($0.shape) }
     }
     mamba.clearVerifyStaging()
+    // Pre-populate host PLE history mirror when present (8 bytes already in CPU RAM) so the
+    // very first token after SSD restore avoids a GPU->CPU `asArray` stall.
+    if mamba.persistentSlotCount >= 4, let pleSlot = mamba[2], pleSlot.dtype == .int32 {
+        mamba.pleHostHistory = pleSlot.asArray(Int32.self)
+    } else {
+        mamba.pleHostHistory = nil
+    }
     mamba.offset = comp.offset
     return true
 }

@@ -114,7 +114,7 @@ public enum CacheStoreBudget {
     public static func canStore(_ cache: [KVCache]) -> Bool {
         let liveBytes = cacheBytes(cache)
         guard liveBytes > 0 else { return true }
-        let physicalFootprint = currentProcessPhysicalFootprintBytes()
+        let physicalFootprint = Self.currentProcessPhysicalFootprintBytes()
         let activeBytes = activeBytesForStoreBudget(
             physicalFootprintBytes: physicalFootprint,
             mlxActiveBytes: max(0, MLX.Memory.activeMemory)
@@ -128,7 +128,7 @@ public enum CacheStoreBudget {
         if ProcessInfo.processInfo.environment["VMLX_CACHE_FETCH_TRACE"] == "1" {
             let source = physicalFootprint == nil ? "mlx_active_fallback" : "phys_footprint"
             let budget = budgetBytes.map(String.init) ?? "unknown"
-            FileHandle.standardError.write(
+            RuntimeDiagnostics.write(
                 Data(
                     "[vmlx][cache/store-budget] cache=\(liveBytes) active=\(activeBytes) budget=\(budget) source=\(source) fraction=\(policy.headroomFraction) allowed=\(allowed)\n"
                         .utf8
@@ -157,6 +157,15 @@ public enum CacheStoreBudget {
         return max(0, mlxActiveBytes)
     }
 
+    /// A store of `cache`. A snapshot of views (``AppendOnlyRowsCache/prefixView(rows:)``) the store owns materializes
+    /// nothing: its rows are the finished cache's own buffers, written run by run without a copy
+    /// (`SafetensorsByteWriter` strided payloads) or served from memory while queued. Pricing it as a full copy refused
+    /// every long-context MiniMax-M3 store on a 128 GB Mac (4.5-4.6 GiB at 35k tokens) although it needs no new memory.
+    public static func canStore(_ cache: [KVCache], ownsSnapshot: Bool) -> Bool {
+        if ownsSnapshot, cacheIsPrefixViews(cache) { return true }
+        return canStore(cache)
+    }
+
     /// Testable core: no MLX state, just the arithmetic.
     ///
     /// `active + storeCost + margin <= budget`, where the margin is whatever share
@@ -166,7 +175,7 @@ public enum CacheStoreBudget {
     static func canStore(
         cacheBytes liveBytes: Int,
         activeBytes: Int = activeBytesForStoreBudget(
-            physicalFootprintBytes: currentProcessPhysicalFootprintBytes(),
+            physicalFootprintBytes: Self.currentProcessPhysicalFootprintBytes(),
             mlxActiveBytes: max(0, MLX.Memory.activeMemory)
         ),
         budgetBytes: Int? = Int(exactly: ProcessInfo.processInfo.physicalMemory),
@@ -187,29 +196,27 @@ public enum CacheStoreBudget {
         guard materializationFactor > 0 else { return true }
         return liveBytes <= allowance / materializationFactor
     }
-}
-
-#if canImport(Darwin)
-    private func currentProcessPhysicalFootprintBytes() -> UInt64? {
-        var info = task_vm_info_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
-        )
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                task_info(
-                    mach_task_self_,
-                    task_flavor_t(TASK_VM_INFO),
-                    $0,
-                    &count
-                )
+    /// Current process physical footprint (`TASK_VM_INFO.phys_footprint`), matching Activity Monitor.
+    static func currentProcessPhysicalFootprintBytes() -> UInt64? {
+        #if canImport(Darwin)
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+            )
+            let result = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(
+                        mach_task_self_,
+                        task_flavor_t(TASK_VM_INFO),
+                        $0,
+                        &count
+                    )
+                }
             }
-        }
-        guard result == KERN_SUCCESS else { return nil }
-        return UInt64(info.phys_footprint)
+            guard result == KERN_SUCCESS else { return nil }
+            return UInt64(info.phys_footprint)
+        #else
+            return nil
+        #endif
     }
-#else
-    private func currentProcessPhysicalFootprintBytes() -> UInt64? {
-        nil
-    }
-#endif
+}

@@ -180,8 +180,43 @@ final class JANGHProjectionKernel {
 /// float result. Admitted per immutable projection and input variant after a bitwise comparison with `JANGHProjectionKernel`
 /// (`JANGHDenseFastAdmission`); otherwise the caller keeps the original kernel.
 final class JANGHDenseFastQMV {
-    private let kernel: MLXFast.MLXFastKernel
+    private let singleKernel: MLXFast.MLXFastKernel
+    private let multiRowKernel: MLXFast.MLXFastKernel
+    private let singleGateUpKernel: MLXFast.MLXFastKernel
+    private let fusedGateUpKernel: MLXFast.MLXFastKernel
     let bits: Int
+    let codebookSignature: String
+
+    nonisolated(unsafe) static var multiRowEnabled =
+        RuntimeEnvironment.value("VMLX_JANGH_DENSE_MULTIROW") != "0"
+    nonisolated(unsafe) static var fusedGateUpEnabled =
+        RuntimeEnvironment.value("VMLX_JANGH_DENSE_FUSED_GATE_UP") != "0"
+    /// Wave 9D: optional override for minimum row count routed through fused `JANGHPrefillKernel.projectSorted`
+    /// (`VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M`). Default `17` keeps Split-K NAX/Steel on `M=5..16` DFlash2
+    /// verify windows (proven faster on both M5+ NAX and M1-M4 Steel) and routes `M>=17` cold prefill through
+    /// fused Gate+Up+SiLU(+H32). Set to `0` to disable fused prefill for A/B testing.
+    nonisolated(unsafe) static var fusedPrefillMinRowsOverride: Int? = {
+        if let raw = RuntimeEnvironment.value("VMLX_JANGH_DENSE_FUSED_PREFILL_MIN_M"),
+            let v = Int(raw)
+        {
+            return v
+        }
+        return nil
+    }()
+
+    static func effectiveFusedPrefillMinRows() -> Int {
+        fusedPrefillMinRowsOverride ?? 17
+    }
+    static let multiRowMaxM: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_JANGH_DENSE_MULTIROW_MAX_M"),
+            let v = Int(raw), v >= 1
+        {
+            return min(v, 16)
+        }
+        // Proven hardware crossover on both M5 Max NAX and M1-M4 Metal 3:
+        // M=1..4 wins 1.25x-2.50x over Split-K; M>=5 hands off to Split-K NAX/Steel.
+        return 4
+    }()
 
     init?(bits: Int, alpha: Double, beta: Double) {
         guard bits == 2 || bits == 4 else { return nil }
@@ -197,16 +232,80 @@ final class JANGHDenseFastQMV {
         }
         let table = levels.map { "as_type<float>(0x\(String($0, radix: 16))u)" }.joined(
             separator: ", ")
+        let sig = levels.map { String($0, radix: 16) }.joined()
+        self.codebookSignature = "\(bits)_\(sig)"
+        let lv = "LV_DENSE_\(bits)_\(sig)"
+        let header = """
+            constant float \(lv)[\(1 << bits)] = {\(table)};
+            inline float vmlx_jangh_bf16_rne(float v) {
+                uint u = as_type<uint>(v);
+                u += 0x7fffu + ((u >> 16) & 1u);
+                return as_type<float>(u & 0xffff0000u);
+            }
+            inline void vmlx_jangh_load16(const device float* p, thread float* v) {
+                const device float4* q = reinterpret_cast<const device float4*>(p);
+                float4 a = q[0], b = q[1], c = q[2], d = q[3];
+                v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+                v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                v[8] = c.x; v[9] = c.y; v[10] = c.z; v[11] = c.w;
+                v[12] = d.x; v[13] = d.y; v[14] = d.z; v[15] = d.w;
+            }
+            inline void vmlx_jangh_load16(const device half* p, thread float* v) {
+                const device half4* q = reinterpret_cast<const device half4*>(p);
+                float4 a = float4(q[0]), b = float4(q[1]), c = float4(q[2]), d = float4(q[3]);
+                v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+                v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+                v[8] = c.x; v[9] = c.y; v[10] = c.z; v[11] = c.w;
+                v[12] = d.x; v[13] = d.y; v[14] = d.z; v[15] = d.w;
+            }
+            template <typename X_T>
+            inline void vmlx_jangh_load16(const device X_T* p, thread float* v) {
+                for (uint i = 0; i < 16u; ++i) v[i] = float(p[i]);
+            }
+            inline float vmlx_jangh_dot16(const device float* p, thread const float* w) {
+                const device float4* q = reinterpret_cast<const device float4*>(p);
+                float4 a = q[0], b = q[1], c = q[2], d = q[3];
+                float partial = 0.0f;
+                partial = fma(a.x, w[0], partial); partial = fma(a.y, w[1], partial);
+                partial = fma(a.z, w[2], partial); partial = fma(a.w, w[3], partial);
+                partial = fma(b.x, w[4], partial); partial = fma(b.y, w[5], partial);
+                partial = fma(b.z, w[6], partial); partial = fma(b.w, w[7], partial);
+                partial = fma(c.x, w[8], partial); partial = fma(c.y, w[9], partial);
+                partial = fma(c.z, w[10], partial); partial = fma(c.w, w[11], partial);
+                partial = fma(d.x, w[12], partial); partial = fma(d.y, w[13], partial);
+                partial = fma(d.z, w[14], partial); partial = fma(d.w, w[15], partial);
+                return partial;
+            }
+            inline float vmlx_jangh_dot16(const device half* p, thread const float* w) {
+                const device half4* q = reinterpret_cast<const device half4*>(p);
+                float4 a = float4(q[0]), b = float4(q[1]), c = float4(q[2]), d = float4(q[3]);
+                float partial = 0.0f;
+                partial = fma(a.x, w[0], partial); partial = fma(a.y, w[1], partial);
+                partial = fma(a.z, w[2], partial); partial = fma(a.w, w[3], partial);
+                partial = fma(b.x, w[4], partial); partial = fma(b.y, w[5], partial);
+                partial = fma(b.z, w[6], partial); partial = fma(b.w, w[7], partial);
+                partial = fma(c.x, w[8], partial); partial = fma(c.y, w[9], partial);
+                partial = fma(c.z, w[10], partial); partial = fma(c.w, w[11], partial);
+                partial = fma(d.x, w[12], partial); partial = fma(d.y, w[13], partial);
+                partial = fma(d.z, w[14], partial); partial = fma(d.w, w[15], partial);
+                return partial;
+            }
+            template <typename X_T>
+            inline float vmlx_jangh_dot16(const device X_T* p, thread const float* w) {
+                float partial = 0.0f;
+                for (uint i = 0; i < 16u; ++i) partial = fma(float(p[i]), w[i], partial);
+                return partial;
+            }
+            """
         let laneWords = 16 * bits / 32
-        let source = """
-            const float LV[\(1 << bits)] = {\(table)};
+        let singleSource = """
             uint lane = thread_index_in_simdgroup;
             uint row0 = threadgroup_position_in_grid.y * 8u + simdgroup_index_in_threadgroup * 4u;
             uint t = threadgroup_position_in_grid.z;
             float accum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (uint block = 0; block < K; block += 512u) {
                 float values[16];
-                for (uint i = 0; i < 16u; ++i) values[i] = float(x[size_t(t) * K + block + lane * 16u + i]);
+                vmlx_jangh_load16(x + size_t(t) * K + block + lane * 16u, values);
                 uint w0 = ((block + lane * 16u) * BITS) >> 5u;
                 for (uint r = 0; r < 4u; ++r) {
                     size_t row = size_t(row0 + r) * WORDS;
@@ -216,30 +315,271 @@ final class JANGHDenseFastQMV {
                     for (uint i = 0; i < 16u; ++i) {
                         uint bit = i * BITS;
                         uint code = (wv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
-                        partial = fma(values[i], LV[code], partial);
+                        partial = fma(values[i], \(lv)[code], partial);
                     }
                     accum[r] += partial;
                 }
             }
             for (uint r = 0; r < 4u; ++r) {
                 float total = simd_sum(accum[r]);
-                if (lane == 0) out[size_t(t) * N + row0 + r] = total * float(scales[row0 + r]);
+                if (lane == 0) out[size_t(t) * N + row0 + r] = OUT_T(total * float(scales[row0 + r]));
             }
             """
-        kernel = MLXFast.metalKernel(
-            name: "jangh_dense_fast_qmv_b\(bits)_" + levels.map { String($0, radix: 16) }.joined(),
-            inputNames: ["x", "packed", "scales"], outputNames: ["out"], source: source,
-            ensureRowContiguous: true)
+        singleKernel = MLXFast.metalKernel(
+            name: "jangh_dense_fast_qmv_b\(bits)_const_" + sig,
+            inputNames: ["x", "packed", "scales"], outputNames: ["out"], source: singleSource,
+            header: header, ensureRowContiguous: true)
+
+        // Wave 8G.1: Register-shared multi-row QMV (M = 2..16). Loads and codebook-decodes each
+        // output row's packed weights ONCE and shares them across all M input rows in the EXACT
+        // per-row FMA order of JANGHProjectionKernel (100% bitwise identical, zero Split-K partial
+        // buffers, zero threadgroup memory, zero barriers; pure Metal 3 for M1-M5+).
+        let multiRowSource = """
+            uint lane = thread_index_in_simdgroup;
+            uint row0 = threadgroup_position_in_grid.y * (2u * R_OUT)
+                + simdgroup_index_in_threadgroup * R_OUT;
+            float accum[M_ROWS][R_OUT];
+            for (uint t = 0; t < M_ROWS; ++t) {
+                for (uint r = 0; r < R_OUT; ++r) accum[t][r] = 0.0f;
+            }
+            for (uint block = 0; block < K; block += 512u) {
+                uint w0 = ((block + lane * 16u) * BITS) >> 5u;
+                size_t xBase = size_t(block + lane * 16u);
+                for (uint r = 0; r < R_OUT; ++r) {
+                    size_t row = size_t(row0 + r) * WORDS;
+                    uint wv[\(laneWords)];
+                    for (uint j = 0; j < \(laneWords)u; ++j) wv[j] = packed[row + w0 + j];
+                    float w[16];
+                    for (uint i = 0; i < 16u; ++i) {
+                        uint bit = i * BITS;
+                        uint code = (wv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
+                        w[i] = \(lv)[code];
+                    }
+                    for (uint t = 0; t < M_ROWS; ++t) {
+                        size_t xOff = size_t(t) * K + xBase;
+                        accum[t][r] += vmlx_jangh_dot16(x + xOff, w);
+                    }
+                }
+            }
+            for (uint r = 0; r < R_OUT; ++r) {
+                float sc = float(scales[row0 + r]);
+                for (uint t = 0; t < M_ROWS; ++t) {
+                    float total = simd_sum(accum[t][r]);
+                    if (lane == 0) out[size_t(t) * N + row0 + r] = OUT_T(total * sc);
+                }
+            }
+            """
+        multiRowKernel = MLXFast.metalKernel(
+            name: "jangh_dense_fast_multirow_qmv_b\(bits)_const_" + sig,
+            inputNames: ["x", "packed", "scales"], outputNames: ["out"], source: multiRowSource,
+            header: header, ensureRowContiguous: true)
+
+        // Wave 8G.2a (V2): M=1 fused Gate+Up+SiLU with zero w[16] register arrays — preloads
+        // x[16] ONCE per K-block and streams 2 gate + 2 up output rows per simdgroup directly
+        // against x[16], matching singleKernel's minimal register footprint while eliminating
+        // the up_proj dispatch, swiglu dispatch, and both [1, N] intermediate HBM tensors.
+        let singleGateUpSource = """
+            uint lane = thread_index_in_simdgroup;
+            uint row0 = threadgroup_position_in_grid.y * 4u + simdgroup_index_in_threadgroup * 2u;
+            float gAccum[2] = {0.0f, 0.0f};
+            float uAccum[2] = {0.0f, 0.0f};
+            for (uint block = 0; block < K; block += 512u) {
+                float values[16];
+                size_t xBase = size_t(block + lane * 16u);
+                vmlx_jangh_load16(x + xBase, values);
+                uint w0 = ((block + lane * 16u) * BITS) >> 5u;
+                for (uint r = 0; r < 2u; ++r) {
+                    size_t row = size_t(row0 + r) * WORDS;
+                    uint gwv[\(laneWords)];
+                    for (uint j = 0; j < \(laneWords)u; ++j) gwv[j] = gatePacked[row + w0 + j];
+                    float gp = 0.0f;
+                    for (uint i = 0; i < 16u; ++i) {
+                        uint bit = i * BITS;
+                        uint code = (gwv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
+                        gp = fma(values[i], \(lv)[code], gp);
+                    }
+                    gAccum[r] += gp;
+
+                    uint uwv[\(laneWords)];
+                    for (uint j = 0; j < \(laneWords)u; ++j) uwv[j] = upPacked[row + w0 + j];
+                    float upv = 0.0f;
+                    for (uint i = 0; i < 16u; ++i) {
+                        uint bit = i * BITS;
+                        uint code = (uwv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
+                        upv = fma(values[i], \(lv)[code], upv);
+                    }
+                    uAccum[r] += upv;
+                }
+            }
+            for (uint r = 0; r < 2u; ++r) {
+                float gTotal = simd_sum(gAccum[r]);
+                float uTotal = simd_sum(uAccum[r]);
+                if (lane == 0) {
+                    float gv = gTotal * float(gateScales[row0 + r]);
+                    float uv = uTotal * float(upScales[row0 + r]);
+                    if (BF16_ROUND != 0) {
+                        gv = vmlx_jangh_bf16_rne(gv);
+                        uv = vmlx_jangh_bf16_rne(uv);
+                        float sig = vmlx_jangh_bf16_rne(1.0f / (1.0f + metal::exp(-gv)));
+                        float act = vmlx_jangh_bf16_rne(gv * sig);
+                        out[row0 + r] = OUT_T(act * uv);
+                    } else {
+                        float gvT = float(OUT_T(gv));
+                        float uvT = float(OUT_T(uv));
+                        float sig = float(OUT_T(1.0f / (1.0f + metal::exp(-gvT))));
+                        float act = float(OUT_T(gvT * sig));
+                        out[row0 + r] = OUT_T(act * uvT);
+                    }
+                }
+            }
+            """
+        singleGateUpKernel = MLXFast.metalKernel(
+            name: "jangh_dense_fast_gate_up_silu_m1_b\(bits)_const_" + sig,
+            inputNames: ["x", "gatePacked", "gateScales", "upPacked", "upScales"],
+            outputNames: ["out"], source: singleGateUpSource,
+            header: header, ensureRowContiguous: true)
+
+        // Wave 8G.2b (V2): Multi-row (M = 2..16) fused Gate+Up+SiLU reusing ONE w[16] register
+        // buffer sequentially across gate then up (halving register pressure vs dual gw+uw arrays).
+        let fusedGateUpSource = """
+            uint lane = thread_index_in_simdgroup;
+            uint row0 = threadgroup_position_in_grid.y * (2u * R_OUT)
+                + simdgroup_index_in_threadgroup * R_OUT;
+            float gAccum[M_ROWS][R_OUT];
+            float uAccum[M_ROWS][R_OUT];
+            for (uint t = 0; t < M_ROWS; ++t) {
+                for (uint r = 0; r < R_OUT; ++r) {
+                    gAccum[t][r] = 0.0f;
+                    uAccum[t][r] = 0.0f;
+                }
+            }
+            for (uint block = 0; block < K; block += 512u) {
+                uint w0 = ((block + lane * 16u) * BITS) >> 5u;
+                size_t xBase = size_t(block + lane * 16u);
+                for (uint r = 0; r < R_OUT; ++r) {
+                    size_t row = size_t(row0 + r) * WORDS;
+                    float w[16];
+                    {
+                        uint gwv[\(laneWords)];
+                        for (uint j = 0; j < \(laneWords)u; ++j) gwv[j] = gatePacked[row + w0 + j];
+                        for (uint i = 0; i < 16u; ++i) {
+                            uint bit = i * BITS;
+                            uint gcode = (gwv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
+                            w[i] = \(lv)[gcode];
+                        }
+                        for (uint t = 0; t < M_ROWS; ++t) {
+                            size_t xOff = size_t(t) * K + xBase;
+                            gAccum[t][r] += vmlx_jangh_dot16(x + xOff, w);
+                        }
+                    }
+                    {
+                        uint uwv[\(laneWords)];
+                        for (uint j = 0; j < \(laneWords)u; ++j) uwv[j] = upPacked[row + w0 + j];
+                        for (uint i = 0; i < 16u; ++i) {
+                            uint bit = i * BITS;
+                            uint ucode = (uwv[bit >> 5u] >> (bit & 31u)) & ((1u << BITS) - 1u);
+                            w[i] = \(lv)[ucode];
+                        }
+                        for (uint t = 0; t < M_ROWS; ++t) {
+                            size_t xOff = size_t(t) * K + xBase;
+                            uAccum[t][r] += vmlx_jangh_dot16(x + xOff, w);
+                        }
+                    }
+                }
+            }
+            for (uint r = 0; r < R_OUT; ++r) {
+                float gsc = float(gateScales[row0 + r]);
+                float usc = float(upScales[row0 + r]);
+                for (uint t = 0; t < M_ROWS; ++t) {
+                    float gTotal = simd_sum(gAccum[t][r]);
+                    float uTotal = simd_sum(uAccum[t][r]);
+                    if (lane == 0) {
+                        float gv = gTotal * gsc;
+                        float uv = uTotal * usc;
+                        if (BF16_ROUND != 0) {
+                            gv = vmlx_jangh_bf16_rne(gv);
+                            uv = vmlx_jangh_bf16_rne(uv);
+                            float sig = vmlx_jangh_bf16_rne(1.0f / (1.0f + metal::exp(-gv)));
+                            float act = vmlx_jangh_bf16_rne(gv * sig);
+                            out[size_t(t) * N + row0 + r] = OUT_T(act * uv);
+                        } else {
+                            float gvT = float(OUT_T(gv));
+                            float uvT = float(OUT_T(uv));
+                            float sig = float(OUT_T(1.0f / (1.0f + metal::exp(-gvT))));
+                            float act = float(OUT_T(gvT * sig));
+                            out[size_t(t) * N + row0 + r] = OUT_T(act * uvT);
+                        }
+                    }
+                }
+            }
+            """
+        fusedGateUpKernel = MLXFast.metalKernel(
+            name: "jangh_dense_fast_gate_up_silu_v2_b\(bits)_const_" + sig,
+            inputNames: ["x", "gatePacked", "gateScales", "upPacked", "upScales"],
+            outputNames: ["out"], source: fusedGateUpSource,
+            header: header, ensureRowContiguous: true)
     }
 
-    func project(_ x: MLXArray, packed: MLXArray, scales: MLXArray) -> MLXArray {
+    func project(
+        _ x: MLXArray, packed: MLXArray, scales: MLXArray, outputDType: DType = .float32
+    ) -> MLXArray {
+        let m = x.dim(0)
         let k = x.dim(1)
         let n = packed.dim(1)
-        return kernel(
+        if m >= 2 && m <= 16 && Self.multiRowEnabled {
+            let rOut = m <= 4 ? 4 : (m <= 8 ? 2 : 1)
+            let rowsPerTG = 2 * rOut
+            if n.isMultiple(of: rowsPerTG) {
+                return multiRowKernel(
+                    [x, packed, scales],
+                    template: [
+                        ("K", k), ("N", n), ("WORDS", k * bits / 32), ("BITS", bits),
+                        ("M_ROWS", m), ("R_OUT", rOut), ("OUT_T", outputDType),
+                    ],
+                    grid: (64, n / rowsPerTG, 1), threadGroup: (64, 1, 1),
+                    outputShapes: [[m, n]], outputDTypes: [outputDType])[0]
+            }
+        }
+        return singleKernel(
             [x, packed, scales],
-            template: [("K", k), ("N", n), ("WORDS", k * bits / 32), ("BITS", bits)],
-            grid: (64, n / 8, x.dim(0)), threadGroup: (64, 1, 1),
-            outputShapes: [[x.dim(0), n]], outputDTypes: [.float32])[0]
+            template: [
+                ("K", k), ("N", n), ("WORDS", k * bits / 32), ("BITS", bits),
+                ("OUT_T", outputDType),
+            ],
+            grid: (64, n / 8, m), threadGroup: (64, 1, 1),
+            outputShapes: [[m, n]], outputDTypes: [outputDType])[0]
+    }
+
+    func projectFusedGateUpSiLU(
+        _ x: MLXArray,
+        gatePacked: MLXArray, gateScales: MLXArray,
+        upPacked: MLXArray, upScales: MLXArray,
+        outputDType: DType
+    ) -> MLXArray {
+        let m = x.dim(0)
+        let k = x.dim(1)
+        let n = gatePacked.dim(1)
+        if m == 1 {
+            return singleGateUpKernel(
+                [x, gatePacked, gateScales, upPacked, upScales],
+                template: [
+                    ("K", k), ("N", n), ("WORDS", k * bits / 32), ("BITS", bits),
+                    ("OUT_T", outputDType), ("BF16_ROUND", outputDType == .bfloat16 ? 1 : 0),
+                ],
+                grid: (64, n / 4, 1), threadGroup: (64, 1, 1),
+                outputShapes: [[1, n]], outputDTypes: [outputDType])[0]
+        }
+        let rOut = m <= 4 ? 2 : 1
+        let rowsPerTG = 2 * rOut
+        return fusedGateUpKernel(
+            [x, gatePacked, gateScales, upPacked, upScales],
+            template: [
+                ("K", k), ("N", n), ("WORDS", k * bits / 32), ("BITS", bits),
+                ("M_ROWS", m), ("R_OUT", rOut), ("OUT_T", outputDType),
+                ("BF16_ROUND", outputDType == .bfloat16 ? 1 : 0),
+            ],
+            grid: (64, n / rowsPerTG, 1), threadGroup: (64, 1, 1),
+            outputShapes: [[m, n]], outputDTypes: [outputDType])[0]
     }
 
     static func eligible(k: Int, n: Int, bits: Int) -> Bool {
@@ -280,7 +620,7 @@ final class JANGHDenseFastAdmission {
             equal = false
         }
         verdicts[key] = equal
-        FileHandle.standardError.write(
+        RuntimeDiagnostics.write(
             Data("[JANGH] projection admission \(key) admitted=\(equal)\n".utf8))
         return equal
     }

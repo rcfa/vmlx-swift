@@ -1,3 +1,4 @@
+import CmlxGraphShim
 import Foundation
 import MLX
 import MLXNN
@@ -25,12 +26,73 @@ public let safeGeluApproximate: @Sendable (MLXArray) -> MLXArray = {
     return { x in CompiledDecodeTrace.isActive ? body(x) : compiled(x) }
 }()
 
+/// This function calculates the `safeGeluApproximate` formula in float32 for bf16 and fp16 inputs
+/// and rounds the result one time to the input dtype. Other dtypes go to `safeGeluApproximate`.
+public let safeGeluApproximateFloat32: @Sendable (MLXArray) -> MLXArray = {
+    // The float32 chain: the casts are inside the body, so a compiled body reads and writes the
+    // input dtype. It runs where the fused Metal kernel cannot: CPU streams, Linux, traces.
+    let body: @Sendable (MLXArray) -> MLXArray = { (x: MLXArray) -> MLXArray in
+        let y = x.asType(.float32)
+        return (0.5 * y * (1 + tanh(sqrt(2 / Float.pi) * (y + 0.044715 * y * y * y))))
+            .asType(x.dtype)
+    }
+    let chain: @Sendable (MLXArray) -> MLXArray = {
+        guard HardwareInfo.isCompiledDecodeSupported else { return body }
+        let compiled = compile(shapeless: true, body)
+        // Inside the outer compiled-decode trace, run the plain body (see safeGeluApproximate).
+        return { x in CompiledDecodeTrace.isActive ? body(x) : compiled(x) }
+    }()
+    return { x in
+        guard x.dtype == .bfloat16 || x.dtype == .float16 else { return safeGeluApproximate(x) }
+        return SafeGELUFloat32Kernel.apply(x) ?? chain(x)
+    }
+}()
+
+/// The fused Metal form of `safeGeluApproximateFloat32` for bf16 and fp16 inputs. The kernel reads
+/// each value one time, calculates the same formula and constants in float, and writes one time.
+enum SafeGELUFloat32Kernel {
+    /// The kernel's output, or nil when the float32 chain must run: no Metal, a stream that is
+    /// not on a Metal device, an empty or too large array, or a traced transformation.
+    static func apply(_ x: MLXArray) -> MLXArray? {
+        #if canImport(Metal)
+            guard defaultStreamIsGPU(), x.size > 0, x.size <= Int(Int32.max),
+                vmlx_graph_array_is_tracer(x.ctx.ctx) == 0
+            else { return nil }
+            return kernel(
+                [x], template: [("T", x.dtype)],
+                grid: (x.size, 1, 1), threadGroup: (256, 1, 1),
+                outputShapes: [x.shape], outputDTypes: [x.dtype]
+            )[0]
+        #else
+            return nil
+        #endif
+    }
+
+    // safeGeluApproximate's constant, from the same Swift expression. Its description is the
+    // shortest decimal that reads back as this Float.
+    private static let sqrtTwoOverPi: Float = sqrt(2 / Float.pi)
+
+    // METAL-ONLY: case 2. Metal kernel, called only under `canImport(Metal)` and when the default
+    // stream is on the GPU (`defaultStreamIsGPU()`); otherwise `safeGeluApproximateFloat32` runs
+    // the float32 chain.
+    private static let kernel = MLXFast.metalKernel(
+        name: "safe_gelu_approximate_float32",
+        inputNames: ["x"], outputNames: ["out"],
+        source: """
+            uint i = thread_position_in_grid.x;
+            float y = static_cast<float>(x[i]);
+            float t = metal::precise::tanh(\(sqrtTwoOverPi)f * (y + 0.044715f * y * y * y));
+            out[i] = static_cast<T>(0.5f * y * (1.0f + t));
+            """
+    )
+}
+
 /// Drop-in replacement for MLXNN.GELU that avoids the Power primitive crash.
 /// Use this anywhere `GELU(approximation: .precise)` or `.tanh` would be used.
 public class SafeGELU: Module, UnaryLayer {
     public override init() { super.init() }
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        safeGeluApproximate(x)
+        safeGeluApproximateFloat32(x)
     }
 }
 
@@ -127,7 +189,7 @@ private enum Qwen4ExpCompiledRoutedSwitchGLU {
         }
         if !didReport {
             didReport = true
-            FileHandle.standardError.write(
+            RuntimeDiagnostics.write(
                 Data(
                     "[Qwen4Exp] compiled_routed_switch_glu=active stock_gather_qmm=true shared_weight_inputs=true dtype=bfloat16\n"
                         .utf8))
@@ -144,16 +206,144 @@ private enum Qwen4ExpCompiledRoutedSwitchGLU {
 }
 
 public func gatherSort(x: MLXArray, indices: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+    let sorted = gatherSortWithOrder(x: x, indices: indices)
+    return (sorted.x, sorted.indices, sorted.inverseOrder)
+}
+
+#if canImport(Metal)
+// METAL-ONLY: case 2. Single-launch O(N) permutation inverse `inv[order[i]] = i`,
+// replacing a second full GPU radix `argSort(order)` on every MoE prefill layer.
+private let invertPermutationKernel = MLXFast.metalKernel(
+    name: "vmlx_invert_permutation_u32",
+    inputNames: ["order"],
+    outputNames: ["inv"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(order_shape[0])) return;
+        inv[order[i]] = T(i);
+        """,
+    ensureRowContiguous: true)
+
+// METAL-ONLY: case 2. Single-launch fused SwiGLU + cast (`silu(gate) * up -> OutT`),
+// eliminating separate FP32->BF16 casts on mixed-precision `gatherQuantizedMM` outputs.
+private let fusedSwiGLUCastKernel = MLXFast.metalKernel(
+    name: "vmlx_switchglu_fused_swiglu_cast",
+    inputNames: ["gate", "up", "lim"],
+    outputNames: ["out"],
+    source: """
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(gate_shape[0])) return;
+        float gv = float(gate[i]);
+        float uv = float(up[i]);
+        if (CLAMP) {
+          const float L = float(lim[0]);
+          gv = metal::min(gv, L);
+          uv = metal::clamp(uv, -L, L);
+        }
+        const float act = (gv / (1.0f + metal::fast::exp(-gv))) * uv;
+        out[i] = static_cast<OutT>(act);
+        """,
+    ensureRowContiguous: true)
+
+// METAL-ONLY: case 2. Single-launch unsort + router-weighted sum + cast to `OutT`,
+// collapsing `down.asType(OutT)` + `scatterUnsort` + `(routed * scores).sum(axis: -2)`
+// into one pass with zero `[rows, routes, D]` intermediate buffer and zero `meta` allocation.
+private let unsortWeightedSumKernel = MLXFast.metalKernel(
+    name: "vmlx_switchglu_unsort_weighted_sum_v2",
+    inputNames: ["down_sorted", "inv_order", "scores"],
+    outputNames: ["out"],
+    source: """
+        const uint d = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint rows = uint(scores_shape[0]);
+        const uint routes = uint(scores_shape[1]);
+        const uint D = uint(down_sorted_shape[1]);
+        if (d >= D || row >= rows) return;
+        const size_t rbase = (size_t)row * (size_t)routes;
+        float acc = 0.0f;
+        for (uint k = 0u; k < routes; ++k) {
+          const size_t inv = size_t(inv_order[rbase + k]);
+          acc = fma(float(down_sorted[inv * (size_t)D + (size_t)d]), float(scores[rbase + k]), acc);
+        }
+        out[(size_t)row * (size_t)D + (size_t)d] = static_cast<OutT>(acc);
+        """,
+    ensureRowContiguous: true)
+
+private let directWeightedSumKernel = MLXFast.metalKernel(
+    name: "vmlx_switchglu_direct_weighted_sum",
+    inputNames: ["down_slots", "scores"],
+    outputNames: ["out"],
+    source: """
+        const uint d = thread_position_in_grid.x;
+        const uint row = thread_position_in_grid.y;
+        const uint rows = uint(scores_shape[0]);
+        const uint routes = uint(scores_shape[1]);
+        const uint D = uint(down_slots_shape[2]);
+        if (d >= D || row >= rows) return;
+        const size_t rbase = (size_t)row * (size_t)routes;
+        float acc = 0.0f;
+        for (uint k = 0u; k < routes; ++k) {
+          acc = fma(float(down_slots[(rbase + k) * (size_t)D + (size_t)d]), float(scores[rbase + k]), acc);
+        }
+        out[(size_t)row * (size_t)D + (size_t)d] = static_cast<OutT>(acc);
+        """,
+    ensureRowContiguous: true)
+
+private nonisolated(unsafe) let switchGLUZeroLimitF32 = MLXArray([Float(0)])
+#endif
+
+private func invertPermutation(_ order: MLXArray) -> MLXArray {
+    #if canImport(Metal)
+    if Device.defaultDevice().deviceType == .gpu, order.ndim == 1, order.size > 0,
+        order.dtype == .uint32 || order.dtype == .int32
+    {
+        let n = order.size
+        let tg = min(256, n)
+        let gx = ((n + tg - 1) / tg) * tg
+        return invertPermutationKernel(
+            [order],
+            template: [("T", order.dtype)],
+            grid: (gx, 1, 1),
+            threadGroup: (tg, 1, 1),
+            outputShapes: [[n]],
+            outputDTypes: [order.dtype])[0]
+    }
+    #endif
+    return argSort(order)
+}
+
+/// `gatherSort` that also returns the sort `order` (so a caller can align per-route values, e.g. routing scores, with
+/// the same permutation instead of sorting again).
+public func gatherSortWithOrder(x: MLXArray, indices: MLXArray)
+    -> (x: MLXArray, indices: MLXArray, inverseOrder: MLXArray, order: MLXArray)
+{
     let m = indices.dim(-1)
     let indices = indices.flattened()
     let order = argSort(indices)
-    let inverseOrder = argSort(order)
+    let inverseOrder = invertPermutation(order)
 
     return (
-        x.flattened(start: 0, end: -3)[order.floorDivide(m)],
+        x.flattened(start: 0, end: -3)[sortedRouteTokens(order, routes: m)],
         indices[order],
-        inverseOrder
+        inverseOrder,
+        order
     )
+}
+
+/// The token of each sorted (token, slot) route: `order / routes` for argSort's non-negative positions, without MLX's
+/// integer `floorDivide`, a composed op whose parts land on the C++ thread-local default stream rather than the
+/// caller's (each call split the command stream, once per MoE layer per prefill chunk). A right shift when `routes`
+/// is a power of two; otherwise a gather from the (token, slot) -> token table. Both are exact, so the result equals
+/// `order.floorDivide(routes)` element for element, in `order`'s dtype.
+public func sortedRouteTokens(_ order: MLXArray, routes: Int) -> MLXArray {
+    precondition(routes > 0, "sortedRouteTokens: routes must be positive")
+    if routes & (routes - 1) == 0 {
+        return rightShift(order, MLXArray(UInt32(routes.trailingZeroBitCount)).asType(order.dtype))
+    }
+    let tokens = order.size / routes
+    precondition(tokens * routes == order.size, "sortedRouteTokens: order is not tokens x routes")
+    let table = broadcast(MLXArray(0 ..< Int32(tokens)).reshaped(tokens, 1), to: [tokens, routes]).flattened()
+    return take(table, order).asType(order.dtype)
 }
 
 public func scatterUnsort(x: MLXArray, invOrder: MLXArray, shape: [Int]? = nil) -> MLXArray {
@@ -307,6 +497,7 @@ public class SwitchGLU: Module, SwitchGLULayer {
         self.activation = activation.function
         self.glue = glue ?? typedSwiGLUGlue
         self.scoredGlue = scoredGlue
+        PrefillQMMNAX.installQuantizedLinearHook()
         self.allowFusedGateUpCache = allowFusedGateUpCache
         self.compileSeparatedDecode = compileSeparatedDecode
         if case .silu = activation {
@@ -460,6 +651,166 @@ public class SwitchGLU: Module, SwitchGLULayer {
         return reducer(input, indices, scores)
     }
 
+    private static let fusedSortedReduceEnabled: Bool =
+        RuntimeEnvironment.value("VMLX_SWITCHGLU_FUSED_REDUCE") != "0"
+
+    /// Direct zero-sort deduplicated routed-MoE slots (`[rows, routes, inputDim]`) in original
+    /// `(row, route)` order so callers (e.g. Qwen3.5 / Qwen4) can fuse weighted reduction +
+    /// shared-expert sigmoid gate + add into a single final kernel with zero `[rows, D]` HBM round-trip.
+    public func callDirectSlots(
+        _ input: MLXArray, indices: MLXArray
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Self.fusedSortedReduceEnabled,
+            !CompiledDecodeTrace.isActive,
+            !SwitchLayerRuntime.propagatePromotedOutput,
+            supportsFusedSwiGLUReduction,
+            Device.defaultDevice().deviceType == .gpu,
+            let gate = gateProj as? QuantizedSwitchLinear,
+            let up = upProj as? QuantizedSwitchLinear,
+            let down = downProj as? QuantizedSwitchLinear,
+            indices.size >= 16,
+            input.dtype == .bfloat16
+        else { return nil }
+        return PrefillQMMNAX.directMoEDedupVerify(
+            x: input, indices: indices,
+            gate: gate, up: up, down: down, swigluLimit: swigluLimit)
+        #else
+        return nil
+        #endif
+    }
+
+    /// Fused sorted routed-MoE reduction for prefill and multi-row DFlash2 verification
+    /// (`indices.size >= 32`):
+    /// - For small/verify slabs (`rows >= 2, nTok <= 256, E <= 512, Q4, dim % 512 == 0`), uses the
+    ///   zero-sort TG-SRAM planner (`directMoEDedupVerify`) + direct weighted sum across M1-M5.
+    /// - On M5+ NAX mixed `bf16 x f16-scales` prefill (`N_tok >= 256`), executes Metal 4 NAX
+    ///   fused `gate+up+SwiGLU` and `down` with zero FP32 metadata promotion.
+    /// - On all other sorted calls, eliminates intermediate FP32->BF16 casts, `scatterUnsort`, and
+    ///   the `[rows, routes, D]` weighted-sum materialization via `fusedSwiGLUCastKernel` +
+    ///   `unsortWeightedSumKernel`.
+    public func callReduced(
+        _ input: MLXArray, indices: MLXArray, scores: MLXArray
+    ) -> MLXArray? {
+        #if canImport(Metal)
+        guard Self.fusedSortedReduceEnabled,
+            !CompiledDecodeTrace.isActive,
+            supportsFusedSwiGLUReduction,
+            Device.defaultDevice().deviceType == .gpu,
+            let gate = gateProj as? QuantizedSwitchLinear,
+            let up = upProj as? QuantizedSwitchLinear,
+            let down = downProj as? QuantizedSwitchLinear,
+            gate.bias == nil, up.bias == nil, down.bias == nil,
+            indices.size >= 32,
+            (input.dtype == .bfloat16 || input.dtype == .float16),
+            (scores.dtype == .bfloat16 || scores.dtype == .float16 || scores.dtype == .float32)
+        else { return nil }
+
+        let inputDim = input.dim(-1)
+        let routes = indices.dim(-1)
+        let rows = input.size / inputDim
+        guard rows > 0, routes > 0,
+            indices.size == rows * routes, scores.size == rows * routes
+        else { return nil }
+
+        if !SwitchLayerRuntime.propagatePromotedOutput,
+            rows >= 2,
+            let downSlots = PrefillQMMNAX.directMoEDedupVerify(
+                x: input, indices: indices,
+                gate: gate, up: up, down: down, swigluLimit: swigluLimit)
+        {
+            let scores2D = scores.reshaped(rows, routes)
+            let tgX = min(256, inputDim)
+            let gridX = ((inputDim + tgX - 1) / tgX) * tgX
+            let out = directWeightedSumKernel(
+                [downSlots, scores2D],
+                template: [("OutT", input.dtype)],
+                grid: (gridX, rows, 1),
+                threadGroup: (tgX, 1, 1),
+                outputShapes: [[rows, inputDim]],
+                outputDTypes: [input.dtype])[0]
+            return out.reshaped(input.shape)
+        }
+
+        let xExp = MLX.expandedDimensions(input, axes: [-2, -3])
+        let sorted = gatherSortWithOrder(x: xExp, indices: indices)
+        let nTok = indices.size
+
+        let downSorted: MLXArray
+        if !SwitchLayerRuntime.propagatePromotedOutput,
+            rows >= 2,
+            let dedupDown = PrefillQMMNAX.sortedMoEDedupVerify(
+                xSorted: sorted.x, sortedIdx: sorted.indices,
+                gate: gate, up: up, down: down, swigluLimit: swigluLimit)
+        {
+            downSorted = dedupDown
+        } else if nTok < 64 {
+            return nil
+        } else {
+            let useBF16PrefillScales =
+                !SwitchLayerRuntime.propagatePromotedOutput
+                && PrefillQMMNAX.isEnabled
+                && nTok >= PrefillQMMNAX.minMoETokens
+                && input.dtype == .bfloat16
+            func prefillScales(_ q: QuantizedSwitchLinear) -> (MLXArray, MLXArray?) {
+                if useBF16PrefillScales, q.mode == .affine, q.scales.dtype == .float16 {
+                    return (q.scales.asType(.bfloat16), q.biases?.asType(.bfloat16))
+                }
+                return (q.scales, q.biases)
+            }
+            let (upS, upB) = prefillScales(up)
+            let (gateS, gateB) = prefillScales(gate)
+            let (downS, downB) = prefillScales(down)
+
+            let xUp = MLX.gatherQuantizedMM(
+                sorted.x, up.weight, scales: upS, biases: upB,
+                rhsIndices: sorted.indices, transpose: true,
+                groupSize: up.groupSize, bits: up.bits, mode: up.mode,
+                sortedIndices: true)
+            let xGate = MLX.gatherQuantizedMM(
+                sorted.x, gate.weight, scales: gateS, biases: gateB,
+                rhsIndices: sorted.indices, transpose: true,
+                groupSize: gate.groupSize, bits: gate.bits, mode: gate.mode,
+                sortedIndices: true)
+            guard xUp.dtype == xGate.dtype else { return nil }
+            let actElems = xGate.size
+            let actGridX = ((actElems + 255) / 256) * 256
+            let limArr = swigluLimit.map { MLXArray([$0]).asType(.float32) } ?? switchGLUZeroLimitF32
+            let activated = fusedSwiGLUCastKernel(
+                [xGate.reshaped(actElems), xUp.reshaped(actElems), limArr],
+                template: [
+                    ("OutT", input.dtype),
+                    ("CLAMP", swigluLimit != nil ? 1 : 0),
+                ],
+                grid: (actGridX, 1, 1),
+                threadGroup: (256, 1, 1),
+                outputShapes: [xGate.shape],
+                outputDTypes: [input.dtype])[0]
+            downSorted = MLX.gatherQuantizedMM(
+                activated, down.weight, scales: downS, biases: downB,
+                rhsIndices: sorted.indices, transpose: true,
+                groupSize: down.groupSize, bits: down.bits, mode: down.mode,
+                sortedIndices: true
+            ).reshaped(nTok, inputDim)
+        }
+
+        let invOrder = sorted.inverseOrder.reshaped(nTok)
+        let scores2D = scores.reshaped(rows, routes)
+        let tgX = min(256, inputDim)
+        let gridX = ((inputDim + tgX - 1) / tgX) * tgX
+        let out = unsortWeightedSumKernel(
+            [downSorted, invOrder, scores2D],
+            template: [("OutT", input.dtype)],
+            grid: (gridX, rows, 1),
+            threadGroup: (tgX, 1, 1),
+            outputShapes: [[rows, inputDim]],
+            outputDTypes: [input.dtype])[0]
+        return out.reshaped(input.shape)
+        #else
+        return nil
+        #endif
+    }
+
     /// True only when all three resident affine expert projections use the
     /// requested packing. Qwen3.8 Flash-Next uses this narrow topology probe
     /// to distinguish its uniform 4M routed bank from the 2L/4S/6S layouts;
@@ -523,11 +874,12 @@ public class SwitchGLU: Module, SwitchGLULayer {
         var alignedScores = preDownScores
 
         if doSort {
+            let sorted = gatherSortWithOrder(x: x, indices: indices)
+            (x, idx, inverseOrder) = (sorted.x, sorted.indices, sorted.inverseOrder)
+            // The scores take the routes' own sort order (the same argSort of the same ids: one sort, not two).
             if let scores = alignedScores {
-                let scoreOrder = argSort(indices.flattened())
-                alignedScores = scores.flattened()[scoreOrder]
+                alignedScores = scores.flattened()[sorted.order]
             }
-            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
         }
 
         func activate(_ gate: MLXArray, _ up: MLXArray) -> MLXArray {
@@ -754,4 +1106,31 @@ enum SwitchLayerRuntime {
     nonisolated(unsafe) static var propagatePromotedOutput: Bool = {
         ProcessInfo.processInfo.environment["VMLX_QUANTIZED_OUTPUT_PROMOTE"] == "1"
     }()
+}
+
+extension SwitchGLU {
+    /// The three resident projections when all are affine/fp `QuantizedSwitchLinear` banks, for model
+    /// kernels that read the expert banks directly (DeepSeek-V4.1 fused decode MoE); nil otherwise.
+    public var quantizedProjections:
+        (gate: QuantizedSwitchLinear, up: QuantizedSwitchLinear, down: QuantizedSwitchLinear)?
+    {
+        guard let gate = gateProj as? QuantizedSwitchLinear,
+            let up = upProj as? QuantizedSwitchLinear,
+            let down = downProj as? QuantizedSwitchLinear
+        else { return nil }
+        return (gate, up, down)
+    }
+}
+
+extension QuantizedSwitchLinear {
+    /// Packed `[experts, out, in * bits / 32]` words.
+    public var packedWeight: MLXArray { weight }
+    /// `[experts, out, in / groupSize]` group scales.
+    public var groupScales: MLXArray { scales }
+    /// `[experts, out, in / groupSize]` affine group biases (nil for fp modes).
+    public var groupBiases: MLXArray? { biases }
+    /// The optional additive projection bias `[experts, out]`.
+    public var projectionBias: MLXArray? { bias }
+    public var inputDimension: Int { inputDims }
+    public var outputDimension: Int { outputDims }
 }

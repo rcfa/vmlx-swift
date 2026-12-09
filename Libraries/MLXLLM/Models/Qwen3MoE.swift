@@ -135,7 +135,7 @@ class Qwen3MoESparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gates = gate(x)
+        let gates = PrefillQMMNAX.narrowLinear(gate, x)
         let softGates = MLX.softmax(gates, axis: -1, precise: true)
 
         let k = topK
@@ -225,7 +225,7 @@ public class Qwen3MoEModelInner: Module {
     }
 }
 
-public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider {
+public class Qwen3MoEModel: Module, LLMModel, KVCacheDimensionProvider, ToolCallTurnBoundaryModel {
     public let vocabularySize: Int
     public let kvHeads: [Int]
 

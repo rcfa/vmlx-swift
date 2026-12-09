@@ -1121,6 +1121,9 @@ public enum QuantizationMode: String, Codable, Sendable {
     case mxfp8
 
     case nvfp4
+
+    /// Block-scaled FP8 (E4M3) quantization format (128x128 blocks with float32/bfloat16 scales).
+    case fp8
 }
 
 /// Dequantize the matrix `w` using the provided `scales` and
@@ -1176,6 +1179,13 @@ public func fromFP8(
 ) -> MLXArray {
     var result = mlx_array_new()
     mlx_from_fp8(&result, x.ctx, dtype.cmlxDtype, stream.ctx)
+    return MLXArray(result)
+}
+
+/// Encode float values as E4M3 bytes using MLX's rounding rules.
+public func toFP8(_ x: MLXArray, stream: StreamOrDevice = .default) -> MLXArray {
+    var result = mlx_array_new()
+    mlx_to_fp8(&result, x.ctx, stream.ctx)
     return MLXArray(result)
 }
 
@@ -1485,6 +1495,7 @@ public func gatherQuantizedMM(
     lhsIndices: MLXArray? = nil, rhsIndices: MLXArray? = nil,
     transpose: Bool = true, groupSize: Int? = nil, bits: Int? = nil,
     mode: QuantizationMode = .affine,
+    globalScale: MLXArray? = nil,
     sortedIndices: Bool = false,
     stream: StreamOrDevice = .default
 ) -> MLXArray {
@@ -1497,7 +1508,7 @@ public func gatherQuantizedMM(
         &result,
         x.ctx, w.ctx, scales.ctx, (biases ?? .mlxNone).ctx, (lhsIndices ?? .mlxNone).ctx,
         (rhsIndices ?? .mlxNone).ctx, transpose,
-        gs, bits, mode.rawValue, sortedIndices,
+        gs, bits, mode.rawValue, (globalScale ?? .mlxNone).ctx, sortedIndices,
         stream.ctx)
 
     return MLXArray(result)

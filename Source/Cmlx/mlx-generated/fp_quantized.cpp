@@ -79,8 +79,7 @@ struct fp8_e4m3 {
     uint32_t sign = f_bits & 0x80000000;
     f_bits ^= sign;
     if (f_bits >= fp8_max) {
-      // Default behavior saturates to min/max
-      bits = 0x7E;
+      bits = (f_bits > 0x7F800000) ? 0x7F : 0x7E;
     } else {
       if (f_bits < (121 << 23)) {
         f_bits = as_type<uint32_t>(
@@ -135,12 +134,16 @@ struct fp8_e8m0 {
   }
 
   operator bfloat16_t() thread {
-    uint16_t out = (bits == 0 ? 0x40 : (static_cast<uint16_t>(bits) << 7));
+    uint16_t out = (bits == 0)
+        ? 0x40
+        : (bits == 0xFF ? 0x7FC0 : (static_cast<uint16_t>(bits) << 7));
     return as_type<bfloat16_t>(out);
   }
 
   operator float() thread {
-    uint32_t out = (bits == 0 ? 0x400000 : (static_cast<uint16_t>(bits) << 23));
+    uint32_t out = (bits == 0)
+        ? 0x400000
+        : (bits == 0xFF ? 0x7FC00000 : (static_cast<uint16_t>(bits) << 23));
     return as_type<float>(out);
   }
 
@@ -190,6 +193,53 @@ inline constexpr short get_bytes_per_pack() {
   return wsize / 8;
 }
 
+// The fp8 mode (group size 128) is block scaled: instead of one uint8 scale
+// per group of a row it has one float scale per [group_size, group_size] tile
+// of the matrix, so the scale of element (r, c) is
+// scales[r / group_size, c / group_size].
+template <int group_size>
+MLX_MTL_CONST bool is_block_scaled = (group_size == 128);
+
+template <int group_size>
+using fp_scale_t =
+    metal::conditional_t<is_block_scaled<group_size>, float, uint8_t>;
+
+template <int group_size>
+inline int scales_per_row(int size) {
+  if constexpr (is_block_scaled<group_size>) {
+    return (size + group_size - 1) / group_size;
+  } else {
+    return size / group_size;
+  }
+}
+
+template <int group_size>
+inline int num_scale_rows(int rows) {
+  if constexpr (is_block_scaled<group_size>) {
+    return (rows + group_size - 1) / group_size;
+  } else {
+    return rows;
+  }
+}
+
+template <int group_size>
+inline int scale_row_offset(int base_row, int row, int stride) {
+  if constexpr (is_block_scaled<group_size>) {
+    return ((base_row + row) / group_size - base_row / group_size) * stride;
+  } else {
+    return row * stride;
+  }
+}
+
+template <int group_size>
+inline int scale_row_start(int row, int stride) {
+  if constexpr (is_block_scaled<group_size>) {
+    return (row / group_size) * stride;
+  } else {
+    return row * stride;
+  }
+}
+
 template <typename T, int group_size>
 static inline T dequantize_scale(uint8_t s) {
   if constexpr (group_size == 16) {
@@ -197,6 +247,15 @@ static inline T dequantize_scale(uint8_t s) {
     return T(*(thread fp8_e4m3*)(&s));
   } else {
     return T(*(thread fp8_e8m0*)(&s));
+  }
+}
+
+template <typename T, int group_size>
+inline T load_scale(const device fp_scale_t<group_size>* s) {
+  if constexpr (is_block_scaled<group_size>) {
+    return T(*s);
+  } else {
+    return dequantize_scale<T, group_size>(*s);
   }
 }
 
@@ -333,6 +392,9 @@ struct QuantizedBlockLoader {
       (n_reads * pack_factor) <= group_size,
       "The number of reads per thread must be less than the group size.");
   static_assert(
+      !is_block_scaled<group_size> || group_size % BROWS == 0,
+      "The rows of a tile must share their block scales.");
+  static_assert(
       group_size % (n_reads * pack_factor) == 0,
       "The group size must be a multiple of the columns read per thread.");
 
@@ -347,14 +409,14 @@ struct QuantizedBlockLoader {
 
   threadgroup T* dst;
   const device uint8_t* src;
-  const device uint8_t* scales;
+  const device fp_scale_t<group_size>* scales;
   // nvfp4 tensor scale, folded into the group scale as fp_dequantize does.
   // Kept in float: it is ~1e-5, so in fp16 small scales lose most bits.
   float inv_scale_enc = 1.0f;
 
   QuantizedBlockLoader(
       const device uint8_t* src_,
-      const device uint8_t* scales_,
+      const device fp_scale_t<group_size>* scales_,
       const int src_ld_,
       threadgroup T* dst_,
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
@@ -373,10 +435,19 @@ struct QuantizedBlockLoader {
         src(src_ + bi * src_ld * bytes_per_pack / pack_factor +
             bj * bytes_per_pack),
         scales(
-            scales_ + bi * src_ld / group_size +
+            scales_ +
+            (is_block_scaled<group_size> ? 0 : bi * src_ld / group_size) +
             (bj * pack_factor) / group_size) {
     if constexpr (has_global_scale) {
       inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+    }
+  }
+
+  float read_scale() const thread {
+    if constexpr (is_block_scaled<group_size>) {
+      return *scales;
+    } else {
+      return float(load_scale<T, group_size>(scales)) * inv_scale_enc;
     }
   }
 
@@ -385,8 +456,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    float scale =
-        float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+    float scale = read_scale();
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, bits>(
           src[i * bytes_per_pack], scale, dst + i * pack_factor);
@@ -405,8 +475,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    float scale =
-        float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+    float scale = read_scale();
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, bits>(
           src[i * bytes_per_pack], scale, dst + i * pack_factor);
@@ -425,16 +494,111 @@ struct QuantizedBlockLoader {
       } else {
         scales += scale_step;
       }
+    } else if (is_block_scaled<group_size>) {
+      group_step_cnt++;
+      if (group_step_cnt == group_size / BROWS) {
+        group_step_cnt = 0;
+        scales += src_ld / group_size;
+      }
     } else {
       scales += group_stride;
     }
   }
 };
 
+template <
+    short BROWS,
+    short BCOLS,
+    short dst_ld,
+    short tgp_size,
+    short group_size>
+struct Fp4HalfLoader {
+  MLX_MTL_CONST short BCOLS_PACKED = BCOLS / 2;
+  MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS) / tgp_size;
+  MLX_MTL_CONST short n_words = n_reads / 4;
+
+  static_assert(
+      n_reads == 4 || n_reads == 8,
+      "Each thread reads one or two words of one group");
+  static_assert(BCOLS % group_size == 0, "The block holds whole groups");
+
+  const int src_ld;
+  const short bi;
+  const short bj;
+
+  threadgroup half* dst;
+  const device uint8_t* src;
+  const device uint8_t* scales;
+
+  Fp4HalfLoader(
+      const device uint8_t* src_,
+      const device uint8_t* scales_,
+      const int src_ld_,
+      threadgroup half* dst_,
+      ushort simd_group_id [[simdgroup_index_in_threadgroup]],
+      ushort simd_lane_id [[thread_index_in_simdgroup]],
+      const device float* global_scale = nullptr) thread
+      : src_ld(src_ld_),
+        bi(n_reads*(simd_group_id * 32 + simd_lane_id) / BCOLS_PACKED),
+        bj((n_reads * (simd_group_id * 32 + simd_lane_id)) % BCOLS_PACKED),
+        dst(dst_ + bi * dst_ld + 2 * bj),
+        src(src_ + bi * src_ld / 2 + bj),
+        scales(scales_ + bi * src_ld / group_size + 2 * bj / group_size) {
+    (void)global_scale;
+  }
+
+  void load_unsafe() const thread {
+    const half2 s = half2(dequantize_scale<half, group_size>(*scales));
+    for (short i = 0; i < n_words; i++) {
+      const uint q = ((const device uint*)src)[i];
+      half2 v0 =
+          as_type<half2>(((q & 0x00070007) << 9) | ((q & 0x00080008) << 12));
+      half2 v1 =
+          as_type<half2>(((q & 0x00700070) << 5) | ((q & 0x00800080) << 8));
+      half2 v2 =
+          as_type<half2>(((q & 0x07000700) << 1) | ((q & 0x08000800) << 4));
+      half2 v3 = as_type<half2>(((q & 0x70007000) >> 3) | (q & 0x80008000));
+      v0 = (v0 * half2(16384.0h)) * s;
+      v1 = (v1 * half2(16384.0h)) * s;
+      v2 = (v2 * half2(16384.0h)) * s;
+      v3 = (v3 * half2(16384.0h)) * s;
+      *(threadgroup uint4*)(dst + 8 * i) = uint4(
+          as_type<uint>(half2(v0.x, v1.x)),
+          as_type<uint>(half2(v2.x, v3.x)),
+          as_type<uint>(half2(v0.y, v1.y)),
+          as_type<uint>(half2(v2.y, v3.y)));
+    }
+  }
+
+  void load_safe(short2 src_tile_dim) const thread {
+    if (bi < src_tile_dim.y && 2 * bj < src_tile_dim.x) {
+      load_unsafe();
+    } else {
+      for (short i = 0; i < n_words; i++) {
+        *(threadgroup uint4*)(dst + 8 * i) = uint4(0);
+      }
+    }
+  }
+
+  void next() thread {
+    src += BCOLS_PACKED;
+    scales += BCOLS / group_size;
+  }
+};
+
+// Use Fp4HalfLoader when dequantizing fp4 into half. Also use it for
+// dequantizing nvfp4 into bfloat16, which has no loss.
+template <typename T, int group_size, int bits, bool has_global_scale>
+inline constexpr bool use_fp4_half_loader() {
+  return !has_global_scale &&
+      ((metal::is_same_v<T, half> && bits == 4) ||
+       (metal::is_same_v<T, bfloat16_t> && bits == 4 && group_size == 16));
+}
+
 template <typename T, int group_size, int bits, int D>
 METAL_FUNC void fp_qmv_quad_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device T* x,
     device T* y,
     constant int& in_vec_size,
@@ -497,11 +661,12 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool has_global_scale = false,
+    bool has_global_scale,
+    bool partial_rows = false,
     int results_per_simdgroup = 4>
 METAL_FUNC void fp_qmv_fast_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -526,24 +691,52 @@ METAL_FUNC void fp_qmv_fast_impl(
 
   // Adjust positions
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = in_vec_size / group_size;
+  const int in_vec_size_g = scales_per_row<group_size>(in_vec_size);
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
 
+  // Reuse the last valid row for reads beyond the output tile.
+  int last_row = results_per_simdgroup - 1;
+  if constexpr (partial_rows) {
+    if (out_row >= out_vec_size) {
+      return;
+    }
+    last_row = min(last_row, out_vec_size - 1 - out_row);
+  }
+
   ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
-  scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  scales += scale_row_start<group_size>(out_row, in_vec_size_g) +
+      simd_lid / scale_step_per_thread;
   x += tid.x * in_vec_size + simd_lid * values_per_thread;
   y += tid.x * out_vec_size + out_row;
 
   for (int k = 0; k < in_vec_size; k += block_size) {
     load_vector<T, U, values_per_thread>(x, x_thread);
 
-    for (int row = 0; row < results_per_simdgroup; row++) {
-      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-      const device auto* sl = scales + row * in_vec_size_g;
+    if constexpr (is_block_scaled<group_size>) {
+      // out_row is aligned to results_per_simdgroup (4 or 2), which divides
+      // group_size (128), so all rows in this simdgroup share one block scale.
+      U s = load_scale<U, group_size>(scales);
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        int src = row;
+        if constexpr (partial_rows) {
+          src = min(row, last_row);
+        }
+        auto wl = (const device uint8_t*)(ws + src * in_vec_size_w);
+        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+      }
+    } else {
+      for (int row = 0; row < results_per_simdgroup; row++) {
+        int src = row;
+        if constexpr (partial_rows) {
+          src = min(row, last_row);
+        }
+        auto wl = (const device uint8_t*)(ws + src * in_vec_size_w);
+        const device auto* sl = scales + src * in_vec_size_g;
 
-      U s = dequantize_scale<U, group_size>(sl[0]);
-      result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+        U s = load_scale<U, group_size>(sl);
+        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+      }
     }
 
     ws += block_size * bytes_per_pack / pack_factor;
@@ -558,7 +751,7 @@ METAL_FUNC void fp_qmv_fast_impl(
 
   for (int row = 0; row < results_per_simdgroup; row++) {
     result[row] = simd_sum(result[row]);
-    if (simd_lid == 0) {
+    if (simd_lid == 0 && row <= last_row) {
       if constexpr (has_global_scale) {
         y[row] = static_cast<T>(result[row] * inv_scale_enc);
       } else {
@@ -571,7 +764,7 @@ METAL_FUNC void fp_qmv_fast_impl(
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 METAL_FUNC void fp_qmv_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -599,7 +792,7 @@ METAL_FUNC void fp_qmv_impl(
 
   // Adjust positions
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = in_vec_size / group_size;
+  const int in_vec_size_g = scales_per_row<group_size>(in_vec_size);
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
   const int used_out_row = min(out_vec_size - results_per_simdgroup, out_row);
@@ -618,7 +811,8 @@ METAL_FUNC void fp_qmv_impl(
   if (out_vec_size < (num_simdgroups * results_per_simdgroup)) {
     ws +=
         out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
-    scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+    scales += scale_row_start<group_size>(out_row, in_vec_size_g) +
+        simd_lid / scale_step_per_thread;
     x += tid.x * in_vec_size + simd_lid * values_per_thread;
     y += tid.x * out_vec_size + out_row;
 
@@ -630,9 +824,10 @@ METAL_FUNC void fp_qmv_impl(
            row < results_per_simdgroup && out_row + row < out_vec_size;
            row++) {
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl = scales + row * in_vec_size_g;
+        const device auto* sl =
+            scales + scale_row_offset<group_size>(out_row, row, in_vec_size_g);
 
-        U s = dequantize_scale<U, group_size>(sl[0]);
+        U s = load_scale<U, group_size>(sl);
         result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
       }
 
@@ -651,9 +846,10 @@ METAL_FUNC void fp_qmv_impl(
            row < results_per_simdgroup && out_row + row < out_vec_size;
            row++) {
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl = scales + row * in_vec_size_g;
+        const device auto* sl =
+            scales + scale_row_offset<group_size>(out_row, row, in_vec_size_g);
 
-        U s = dequantize_scale<U, group_size>(sl[0]);
+        U s = load_scale<U, group_size>(sl);
         result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
       }
     }
@@ -676,7 +872,8 @@ METAL_FUNC void fp_qmv_impl(
   else {
     ws += used_out_row * in_vec_size_w +
         simd_lid * packs_per_thread * bytes_per_pack;
-    scales += used_out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+    scales += scale_row_start<group_size>(used_out_row, in_vec_size_g) +
+        simd_lid / scale_step_per_thread;
     x += tid.x * in_vec_size + simd_lid * values_per_thread;
     y += tid.x * out_vec_size + used_out_row;
 
@@ -686,9 +883,10 @@ METAL_FUNC void fp_qmv_impl(
 
       for (int row = 0; row < results_per_simdgroup; row++) {
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl = scales + row * in_vec_size_g;
+        const device auto* sl = scales +
+            scale_row_offset<group_size>(used_out_row, row, in_vec_size_g);
 
-        U s = dequantize_scale<U, group_size>(sl[0]);
+        U s = load_scale<U, group_size>(sl);
         result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
       }
 
@@ -705,9 +903,10 @@ METAL_FUNC void fp_qmv_impl(
 
       for (int row = 0; row < results_per_simdgroup; row++) {
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl = scales + row * in_vec_size_g;
+        const device auto* sl = scales +
+            scale_row_offset<group_size>(used_out_row, row, in_vec_size_g);
 
-        U s = dequantize_scale<U, group_size>(sl[0]);
+        U s = load_scale<U, group_size>(sl);
         result[row] +=
             qdot_safe<U, values_per_thread, bits>(wl, x_thread, s, remaining);
       }
@@ -732,7 +931,7 @@ METAL_FUNC void fp_qmv_impl(
 template <typename T, int group_size, int bits, int vecs_per_tg, int k_lanes>
 METAL_FUNC void fp_qmv_wide_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device T* x,
     device T* y,
     const constant int& in_vec_size,
@@ -745,7 +944,8 @@ METAL_FUNC void fp_qmv_wide_impl(
   constexpr int results_per_simdgroup = SIMD_SIZE / k_lanes;
   constexpr int pack_factor = get_pack_factor<32, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack<32>();
-  constexpr int nf4 = group_size / 4; // float4 lanes per quant group
+  constexpr int chunk = is_block_scaled<group_size> ? 32 : group_size;
+  constexpr int nf4 = chunk / 4; // float4 lanes per quant group
 
   typedef float U;
 
@@ -760,9 +960,10 @@ METAL_FUNC void fp_qmv_wide_impl(
   const int row = min(out_row, out_vec_size - 1);
 
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = in_vec_size / group_size;
+  const int in_vec_size_g = in_vec_size / chunk;
   const device uint8_t* wrow = (const device uint8_t*)w + row * in_vec_size_w;
-  const device uint8_t* srow = scales + row * in_vec_size_g;
+  const device auto* srow = scales +
+      scale_row_start<group_size>(row, scales_per_row<group_size>(in_vec_size));
 
   // One device pointer per streamed vector; the clamp keeps an out-of-range
   // tail slot reading a valid row (it is never written below).
@@ -777,8 +978,8 @@ METAL_FUNC void fp_qmv_wide_impl(
   // dequantized to float4 lanes and dot()'d against each streamed vector. One
   // group per iteration keeps weight-register pressure low for occupancy.
   for (int g = k_lane; g < in_vec_size_g; g += k_lanes) {
-    const int k0 = g * group_size;
-    U s = dequantize_scale<U, group_size>(srow[g]);
+    const int k0 = g * chunk;
+    U s = load_scale<U, group_size>(srow + k0 / group_size);
     const device uint8_t* wg = wrow + k0 * bytes_per_pack / pack_factor;
 
     float4 w4[nf4];
@@ -847,7 +1048,7 @@ METAL_FUNC void fp_qmv_wide_impl(
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 METAL_FUNC void fp_qvm_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -879,11 +1080,13 @@ METAL_FUNC void fp_qvm_impl(
 
   // Adjust positions
   const int out_vec_size_w = out_vec_size * bytes_per_pack / pack_factor;
-  const int out_vec_size_g = out_vec_size / group_size;
+  const int out_vec_size_g = scales_per_row<group_size>(out_vec_size);
   // 32 * (tid.y * 2 + simd_gid)
   int out_col = pack_factor * tn * (tid.y * num_simdgroups + simd_gid);
   ws += out_col * bytes_per_pack / pack_factor + simd_lid * out_vec_size_w;
-  scales += out_col / group_size + simd_lid * out_vec_size_g;
+  int in_row = simd_lid;
+  scales += out_col / group_size +
+      scale_row_start<group_size>(in_row, out_vec_size_g);
   x += tid.x * in_vec_stride + simd_lid;
   y += tid.x * out_vec_size + out_col;
 
@@ -901,31 +1104,35 @@ METAL_FUNC void fp_qvm_impl(
   if (remaining == 0) {
     for (int i = 0; i < in_vec_size; i += block_size) {
       x_local = *x;
-      scale = dequantize_scale<U, group_size>(*scales);
+      scale = load_scale<U, group_size>(scales);
       w_local = *((device vec_w*)ws);
       qouter<U, tn * pack_factor, bits>(
           (thread uint8_t*)&w_local, x_local, scale, result);
 
       x += block_size;
-      scales += block_size * out_vec_size_g;
+      scales +=
+          scale_row_offset<group_size>(in_row, block_size, out_vec_size_g);
+      in_row += block_size;
       ws += block_size * out_vec_size_w;
     }
   } else {
     for (int i = block_size; i < in_vec_size; i += block_size) {
       x_local = *x;
-      scale = dequantize_scale<U, group_size>(*scales);
+      scale = load_scale<U, group_size>(scales);
       w_local = *((device vec_w*)ws);
 
       qouter<U, tn * pack_factor, bits>(
           (thread uint8_t*)&w_local, x_local, scale, result);
 
       x += block_size;
-      scales += block_size * out_vec_size_g;
+      scales +=
+          scale_row_offset<group_size>(in_row, block_size, out_vec_size_g);
+      in_row += block_size;
       ws += block_size * out_vec_size_w;
     }
     if (static_cast<int>(simd_lid) < remaining) {
       x_local = *x;
-      scale = dequantize_scale<U, group_size>(*scales);
+      scale = load_scale<U, group_size>(scales);
       w_local = *((device vec_w*)ws);
     } else {
       x_local = 0;
@@ -956,21 +1163,23 @@ METAL_FUNC void fp_qvm_impl(
 
 template <
     typename T,
-    const int group_size,
-    const int bits,
-    const bool aligned_N,
-    const bool has_global_scale = false,
-    const int BM = 32,
-    const int BK = 32,
-    const int BN = 32>
+    int group_size,
+    int bits,
+    bool has_global_scale,
+    bool aligned_N,
+    typename U = T,
+    int BM = 32,
+    int BK = 32,
+    int BN = 32,
+    typename TW>
 METAL_FUNC void fp_qmm_t_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
-    device T* y,
+    device U* y,
     threadgroup T* Xs,
-    threadgroup T* Ws,
+    threadgroup TW* Ws,
     const constant int& K,
     const constant int& N,
     const constant int& M,
@@ -993,19 +1202,23 @@ METAL_FUNC void fp_qmm_t_impl(
 
   // Instantiate the appropriate BlockMMA and Loader
   using mma_t = mlx::steel::
-      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+      BlockMMA<T, U, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
   using loader_x_t =
       mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T,
-      BN,
-      BK,
-      BK_padded,
-      1,
-      WM * WN * SIMD_SIZE,
-      group_size,
-      bits,
-      has_global_scale>;
+  // Use shortcut when loading fp4 quants to half weights
+  using loader_w_t = metal::conditional_t<
+      metal::is_same_v<TW, half> && (bits == 4) && !has_global_scale,
+      Fp4HalfLoader<BN, BK, BK_padded, WM * WN * SIMD_SIZE, group_size>,
+      QuantizedBlockLoader<
+          T,
+          BN,
+          BK,
+          BK_padded,
+          1,
+          WM * WN * SIMD_SIZE,
+          group_size,
+          bits,
+          has_global_scale>>;
 
   // Set the block
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -1017,7 +1230,7 @@ METAL_FUNC void fp_qmm_t_impl(
 
   x += y_row * static_cast<int64_t>(K);
   wl += y_col * K_w;
-  scales += y_col * K_g;
+  scales += scale_row_start<group_size>(y_col, K_g);
   y += y_row * static_cast<int64_t>(N) + y_col;
 
   // Make the x loader and mma operation
@@ -1108,13 +1321,13 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool has_global_scale = false,
+    bool has_global_scale, // unimplemented
     int BM = 32,
     int BK = 32,
     int BN = 32>
 METAL_FUNC void fp_qmm_n_impl(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -1272,11 +1485,11 @@ METAL_FUNC void fp_qmm_n_impl(
   }
 }
 
-template <typename T>
+template <typename T, typename S>
 METAL_FUNC void adjust_matrix_offsets(
     const device T*& x,
     const device uint32_t*& w,
-    const device uint8_t*& scales,
+    const device S*& scales,
     device T*& y,
     int output_stride,
     const constant int& x_batch_ndims,
@@ -1307,11 +1520,11 @@ METAL_FUNC void adjust_matrix_offsets(
   y += tid.z * output_stride;
 }
 
-template <bool has_global_scale, typename T>
+template <bool has_global_scale, typename T, typename S>
 METAL_FUNC void adjust_matrix_offsets(
     const device T*& x,
     const device uint32_t*& w,
-    const device uint8_t*& scales,
+    const device S*& scales,
     const device float*& global_scale,
     const device uint32_t* lhs_indices,
     const device uint32_t* rhs_indices,
@@ -1365,7 +1578,7 @@ METAL_FUNC void adjust_matrix_offsets(
 template <typename T, int group_size, int bits, int D, bool batched>
 [[kernel]] void fp_qmv_quad(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device T* x,
     device T* y,
     const constant int& in_vec_size,
@@ -1405,12 +1618,13 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale,
     bool batched,
-    bool has_global_scale = false,
+    bool partial_rows = false,
     int results_per_simdgroup = 4>
 [[kernel]] void fp_qmv_fast(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -1448,6 +1662,7 @@ template <
       group_size,
       bits,
       has_global_scale,
+      partial_rows,
       results_per_simdgroup>(
       w,
       scales,
@@ -1465,12 +1680,13 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale,
     bool batched,
-    bool has_global_scale = false,
+    bool partial_rows = false, // unused
     int results_per_simdgroup = 4>
 [[kernel]] void fp_qmv(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -1525,7 +1741,7 @@ template <
     bool batched>
 [[kernel]] void fp_qmv_wide(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device T* x,
     device T* y,
     const constant int& in_vec_size,
@@ -1565,11 +1781,206 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool batched,
-    bool has_global_scale = false>
+    int WK = 8,
+    int BN = 32,
+    int TM = 1>
+[[kernel]] void fp_qmv_mma(
+    const device uint32_t* w,
+    const device fp_scale_t<group_size>* scales,
+    const device T* x,
+    device T* y,
+    const constant int& K,
+    const constant int& N,
+    const constant int& M,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  static_assert(BN % 8 == 0, "BN should be divisible by 8");
+  static_assert(TM == 1 || TM == 2, "qmv_mma takes at most 16 rows");
+  static_assert(
+      (group_size == 16 && bits == 4) ||
+          (group_size == 32 && (bits == 4 || bits == 8)),
+      "qmv_mma reads nvfp4, mxfp4 and mxfp8");
+
+  using Frag = mlx::steel::BaseMMAFrag<float, 8, 8>;
+  using frag_t = typename Frag::frag_type;
+  using scale_t = metal::conditional_t<group_size == 16, half2, float>;
+  constexpr int BK = 128;
+  constexpr short TN = BN / 8;
+  constexpr int pack_factor = 8 / bits;
+  constexpr short loads = bits / 4;
+
+  const short2 coord = Frag::get_coord(simd_lid);
+  const short fn = coord.x;
+  const short fm = coord.y;
+  const int row_bytes = K / pack_factor;
+  const int row_scales = K / group_size;
+
+  const int y_col = tid.x * BN;
+  auto wl = (const device uint8_t*)w +
+      (y_col + fm) * static_cast<int64_t>(row_bytes) + 16 * fn / pack_factor;
+  scales +=
+      (y_col + fm) * static_cast<int64_t>(row_scales) + 16 * fn / group_size;
+  x += fn * static_cast<int64_t>(K) + 16 * fm;
+
+  bool x_rows[TM][2];
+  frag_t C[TN][TM];
+  STEEL_PRAGMA_UNROLL
+  for (short mt = 0; mt < TM; mt++) {
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 2; j++) {
+      x_rows[mt][j] = 8 * mt + fn + j < M;
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < TN; t++) {
+      C[t][mt] = frag_t(0);
+    }
+  }
+
+  for (int k = simd_gid * BK; k < K; k += WK * BK) {
+    vec<T, 8> xs[TM][2][2];
+    STEEL_PRAGMA_UNROLL
+    for (short mt = 0; mt < TM; mt++) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < 2; j++) {
+        const device T* xr = x + (8 * mt + j) * static_cast<int64_t>(K) + k;
+        STEEL_PRAGMA_UNROLL
+        for (short h = 0; h < 2; h++) {
+          xs[mt][j][h] = x_rows[mt][j] ? *(const device vec<T, 8>*)(xr + 8 * h)
+                                       : vec<T, 8>(0);
+        }
+      }
+    }
+    uint4 ws[TN][loads];
+    scale_t sc[TN];
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < TN; t++) {
+      const device uint8_t* wt =
+          wl + 8 * t * static_cast<int64_t>(row_bytes) + k / pack_factor;
+      STEEL_PRAGMA_UNROLL
+      for (short l = 0; l < loads; l++) {
+        ws[t][l] = *(const device uint4*)(wt + 16 * l);
+      }
+      const device uint8_t* st =
+          scales + 8 * t * static_cast<int64_t>(row_scales) + k / group_size;
+      if constexpr (group_size == 16) {
+        const ushort s = *(const device ushort*)st;
+        sc[t] = half2(
+            dequantize_scale<half, group_size>(s & 0xff),
+            dequantize_scale<half, group_size>(s >> 8));
+      } else {
+        sc[t] = dequantize_scale<float, group_size>(*st) *
+            (bits == 4 ? 16384.0f : 256.0f);
+      }
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short g = 0; g < 4; g++) {
+      frag_t b[4][TM];
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < 4; i++) {
+        const short f = 4 * g + i;
+        STEEL_PRAGMA_UNROLL
+        for (short mt = 0; mt < TM; mt++) {
+          b[i][mt] = frag_t(
+              float(xs[mt][0][f / 8][f % 8]), float(xs[mt][1][f / 8][f % 8]));
+        }
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < TN; t++) {
+        uint p[4];
+        if constexpr (bits == 4) {
+          const uint lo = ws[t][0][g / 2];
+          const uint hi = ws[t][0][2 + g / 2];
+          const uint q = (g % 2) == 0 ? (lo & 0xffff) | (hi << 16)
+                                      : (lo >> 16) | (hi & 0xffff0000);
+          p[0] = ((q & 0x00070007) << 9) | ((q & 0x00080008) << 12);
+          p[1] = ((q & 0x00700070) << 5) | ((q & 0x00800080) << 8);
+          p[2] = ((q & 0x07000700) << 1) | ((q & 0x08000800) << 4);
+          p[3] = ((q & 0x70007000) >> 3) | (q & 0x80008000);
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < 4; i++) {
+            const uint q = ((ws[t][0][g] >> (8 * i)) & 0xff) |
+                (((ws[t][1][g] >> (8 * i)) & 0xff) << 16);
+            p[i] = ((q & 0x00800080) << 8) | ((q & 0x007f007f) << 7);
+          }
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < 4; i++) {
+          frag_t a;
+          if constexpr (group_size == 16) {
+            const half2 v = (as_type<half2>(p[i]) * half2(16384.0h)) * sc[t];
+            a = frag_t(float(v.x), float(v.y));
+          } else {
+            const half2 v = as_type<half2>(p[i]);
+            a = frag_t(float(v.x) * sc[t], float(v.y) * sc[t]);
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short mt = 0; mt < TM; mt++) {
+            Frag::mma(C[t][mt], a, b[i][mt], C[t][mt]);
+          }
+        }
+      }
+    }
+  }
+
+  constexpr int tile_elems = TN * TM * 2;
+  threadgroup float Ps[(WK - 1) * tile_elems * 32];
+  if (simd_gid > 0) {
+    threadgroup float* p = Ps + (simd_gid - 1) * tile_elems * 32 + simd_lid;
+    STEEL_PRAGMA_UNROLL
+    for (short t = 0; t < TN; t++) {
+      STEEL_PRAGMA_UNROLL
+      for (short mt = 0; mt < TM; mt++) {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 2; j++) {
+          p[((t * TM + mt) * 2 + j) * 32] = C[t][mt][j];
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid == 0) {
+    for (int s = 0; s < WK - 1; s++) {
+      const threadgroup float* p = Ps + s * tile_elems * 32 + simd_lid;
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < TN; t++) {
+        STEEL_PRAGMA_UNROLL
+        for (short mt = 0; mt < TM; mt++) {
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < 2; j++) {
+            C[t][mt][j] += p[((t * TM + mt) * 2 + j) * 32];
+          }
+        }
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short mt = 0; mt < TM; mt++) {
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < 2; j++) {
+        if (x_rows[mt][j]) {
+          device T* yr =
+              y + (8 * mt + fn + j) * static_cast<int64_t>(N) + y_col + fm;
+          STEEL_PRAGMA_UNROLL
+          for (short t = 0; t < TN; t++) {
+            yr[8 * t] = static_cast<T>(C[t][mt][j]);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale,
+    bool batched>
 [[kernel]] void fp_qvm(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -1617,9 +2028,9 @@ template <
 }
 
 template <typename T, const int group_size, int bits, int split_k = 32>
-[[kernel]] void fp_qvm_split_k(
+[[kernel]] void fp_qvm_splitk(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device T* x,
     device T* y,
     const constant int& in_vec_size,
@@ -1674,17 +2085,17 @@ template <typename T, const int group_size, int bits, int split_k = 32>
 
 template <
     typename T,
-    const int group_size,
-    const int bits,
-    const bool aligned_N,
-    const bool batched,
-    const bool has_global_scale = false,
-    const int BM = 32,
-    const int BK = 32,
-    const int BN = 32>
+    int group_size,
+    int bits,
+    bool has_global_scale,
+    bool aligned_N,
+    bool batched,
+    int BM = 32,
+    int BK = 32,
+    int BN = 32>
 [[kernel]] void fp_qmm_t(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     device T* y,
@@ -1705,9 +2116,13 @@ template <
   (void)lid;
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using TW = metal::conditional_t<
+      use_fp4_half_loader<T, group_size, bits, has_global_scale>(),
+      half,
+      T>;
 
   threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  threadgroup TW Ws[BN * BK_padded];
 
   if (batched) {
     adjust_matrix_offsets(
@@ -1725,7 +2140,16 @@ template <
         s_strides,
         tid);
   }
-  fp_qmm_t_impl<T, group_size, bits, aligned_N, has_global_scale, BM, BK, BN>(
+  fp_qmm_t_impl<
+      T,
+      group_size,
+      bits,
+      has_global_scale,
+      aligned_N,
+      T,
+      BM,
+      BK,
+      BN>(
       w,
       scales,
       global_scale,
@@ -1747,14 +2171,15 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale, // unimplemented
+    bool aligned_N, // unused
     bool batched,
-    bool has_global_scale = false,
     int BM = 32,
     int BK = 32,
     int BN = 32>
 [[kernel]] void fp_qmm_n(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device T* x,
     device T* y,
     const constant int& K,
@@ -1803,7 +2228,7 @@ template <
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 [[kernel]] void fp_gather_qmv_fast(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     const device uint32_t* lhs_indices,
@@ -1847,7 +2272,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
       w_strides,
       s_strides,
       tid);
-  fp_qmv_fast_impl<T, group_size, bits, has_global_scale>(
+  fp_qmv_fast_impl<T, group_size, bits, has_global_scale, false>(
       w,
       scales,
       global_scale,
@@ -1863,7 +2288,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 [[kernel]] void fp_gather_qmv(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     const device uint32_t* lhs_indices,
@@ -1923,7 +2348,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 [[kernel]] void fp_gather_qvm(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     const device uint32_t* lhs_indices,
@@ -1983,16 +2408,17 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
 
 template <
     typename T,
-    const int group_size,
-    const int bits,
-    const bool aligned_N,
-    const bool has_global_scale = false,
-    const int BM = 32,
-    const int BK = 32,
-    const int BN = 32>
+    int group_size,
+    int bits,
+    bool has_global_scale,
+    bool aligned_N,
+    bool batched, // unused
+    int BM = 32,
+    int BK = 32,
+    int BN = 32>
 [[kernel]] void fp_gather_qmm_t(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     const device uint32_t* lhs_indices,
@@ -2044,7 +2470,16 @@ template <
       w_strides,
       s_strides,
       tid);
-  fp_qmm_t_impl<T, group_size, bits, aligned_N, has_global_scale, BM, BK, BN>(
+  fp_qmm_t_impl<
+      T,
+      group_size,
+      bits,
+      has_global_scale,
+      aligned_N,
+      T,
+      BM,
+      BK,
+      BN>(
       w,
       scales,
       global_scale,
@@ -2064,17 +2499,19 @@ template <
 
 template <
     typename T,
-    const int group_size,
-    const int bits,
-    const bool aligned_N,
-    const int BM = 32,
-    const int BK = 32,
-    const int BN = 32>
+    int group_size,
+    int bits,
+    bool has_global_scale, // unimplemented
+    bool aligned_N,
+    bool batched, // unused
+    int BM = 32,
+    int BK = 32,
+    int BN = 32>
 [[kernel]] void fp_qmm_t_splitk(
     const device uint32_t* w [[buffer(0)]],
     const device uint8_t* scales [[buffer(1)]],
     const device T* x [[buffer(2)]],
-    device T* y [[buffer(3)]],
+    device float* y [[buffer(3)]],
     const constant int& K [[buffer(4)]],
     const constant int& N [[buffer(5)]],
     const constant int& M [[buffer(6)]],
@@ -2089,8 +2526,14 @@ template <
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int pack_factor = get_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
+  using TW = metal::conditional_t<
+      use_fp4_half_loader<T, group_size, bits, /* has_global_scale */ false>(),
+      half,
+      T>;
+
   threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  threadgroup TW Ws[BN * BK_padded];
+
   const int k_start = tid.z * k_partition_size;
   x += k_start;
 
@@ -2099,7 +2542,7 @@ template <
   scales += k_start / group_size;
   y += tid.z * static_cast<int64_t>(split_k_partition_stride);
 
-  fp_qmm_t_impl<T, group_size, bits, aligned_N, false, BM, BK, BN>(
+  fp_qmm_t_impl<T, group_size, bits, false, aligned_N, float, BM, BK, BN>(
       (const device uint32_t*)wl,
       scales,
       nullptr,
@@ -2121,13 +2564,15 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool has_global_scale = false,
+    bool has_global_scale, // unimplemented
+    bool aligned_N, // unused
+    bool batched, // unused
     int BM = 32,
     int BK = 32,
     int BN = 32>
 [[kernel]] void fp_gather_qmm_n(
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device T* x,
     const device uint32_t* lhs_indices,
@@ -2201,17 +2646,17 @@ template <
     typename T,
     int group_size,
     int bits,
-    int BM,
-    int BN,
-    int BK,
-    int WM,
-    int WN,
+    bool has_global_scale,
     bool transpose,
-    bool has_global_scale = false>
+    int BM = 16,
+    int BN = 32,
+    int BK = 32,
+    int WM = 1,
+    int WN = 2>
 [[kernel]] void fp_gather_qmm_rhs(
     const device T* x,
     const device uint32_t* w,
-    const device uint8_t* scales,
+    const device fp_scale_t<group_size>* scales,
     const device float* global_scale,
     const device int32_t* offsets,
     device T* y,
@@ -2257,12 +2702,14 @@ template <
 
   // Compute the block
   const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = K / group_size;
+  const int K_g = scales_per_row<group_size>(K);
   const int N_w = N * bytes_per_pack / pack_factor;
-  const int N_g = N / group_size;
+  const int N_g = scales_per_row<group_size>(N);
   const int K_it = K / BK;
   const size_t stride_w = transpose ? N * K_w : K * N_w;
-  const size_t stride_s = transpose ? N * K_g : K * N_g;
+  const size_t stride_s =
+      size_t(num_scale_rows<group_size>(transpose ? N : K)) *
+      (transpose ? K_g : N_g);
   int y_row;
   int group;
   short tgp_bm;
@@ -2288,7 +2735,8 @@ template <
   x += y_row_long * K;
   y += y_row_long * N + y_col_long;
   wl += transpose ? y_col_long * K_w : y_col * bytes_per_pack / pack_factor;
-  scales += transpose ? y_col_long * K_g : y_col / group_size;
+  scales += transpose ? size_t(scale_row_start<group_size>(y_col, K_g))
+                      : y_col / group_size;
 
   // Prepare threadgroup mma operation
   thread mma_t mma_op(simd_group_id, simd_lane_id);

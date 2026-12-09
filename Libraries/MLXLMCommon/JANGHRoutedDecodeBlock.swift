@@ -16,7 +16,8 @@ final class JANGHRoutedDecodeBlock {
     private let inputRotation: JANGHFormatContract.Rotation
     private let rowRotation = JANGHRowRotation()
 
-    init(banks: JANGHMappedBanks, parentModule: String, activationLimit: Float?) throws {
+    init(banks: JANGHMappedBanks, parentModule: String, activationLimit: Float?,
+         activation: JANGTActivation = .silu) throws {
         if let activationLimit, !activationLimit.isFinite || activationLimit <= 0 {
             throw JANGHFormatContract.ValidationError.invalid("invalid JANGH activation limit")
         }
@@ -26,11 +27,12 @@ final class JANGHRoutedDecodeBlock {
         downKernel = try JANGHWeightedDownKernel(contract: banks.contract, module: parentModule + ".down_proj")
         gateUpKernel = try JANGHFusedGateUpKernel(
             contract: banks.contract, gateModule: parentModule + ".gate_proj",
-            upModule: parentModule + ".up_proj", outputRotation: downKernel.inputRotation)
+            upModule: parentModule + ".up_proj", outputRotation: downKernel.inputRotation,
+            activation: activation)
         limit = activationLimit
         prefillGateUp = try JANGHPrefillKernel(
             contract: banks.contract, module: parentModule + ".gate_proj",
-            upModule: parentModule + ".up_proj")
+            upModule: parentModule + ".up_proj", activation: activation)
         prefillDown = try JANGHPrefillKernel(
             contract: banks.contract, module: parentModule + ".down_proj")
         inputRotation = banks.contract.projections[parentModule + ".gate_proj"]!.rotation
@@ -50,24 +52,37 @@ final class JANGHRoutedDecodeBlock {
         else { throw JANGHFormatContract.ValidationError.invalid("invalid JANGH routed shape") }
         let width = input.dim(-1), routes = indices.dim(-1)
         let flat = input.reshaped(-1, width), ids = indices.reshaped(-1, routes)
-        if indices.size < 64 || forceDecode {
+        let experts = max(1, gate.packed.dim(0))
+        let useDecode = forceDecode
+            || indices.size < 64
+            || (flat.dim(0) <= 16 && Double(indices.size) < Double(experts) * 1.5)
+        if useDecode {
             return try callAsFunction(flat, indices: ids, scores: scores.reshaped(ids.shape), outputDType: outputDType)
                 .reshaped(input.shape)
         }
         let order = argSort(ids.flattened())
-        let inverse = argSort(order)
-        let sortedIDs = take(ids.flattened(), order)
+        let inverse = JANGTRoutedExpertLayer.invertPermutation(order)
+        let sortedIDs = take(ids.flattened(), order).asType(.uint32)
         var prepared = flat
         if inputRotation == .hadamard32 {
             prepared = try rowRotation(flat)
         }
-        let sortedInput = take(prepared, order.floorDivide(routes), axis: 0)
+        let sortedInput = take(prepared, JANGTRoutedExpertLayer.sourceRows(order, routes: routes), axis: 0)
+        let resolvedBackend = JANGHPrefillKernel.resolvedBackend(
+            dtype: sortedInput.dtype, requested: backend ?? JANGHPrefillKernel.nativeBackend)
+        let planTileRows = resolvedBackend == .nax ? 64 : 16
+        let plan: JANGTPrefillKernel.ExpertTilePlan? =
+            (JANGTPrefillKernel.expertTilesEnabled && gate.packed.dim(0) > 1)
+            ? JANGTPrefillKernel.expertTilePlan(
+                sortedIndices: sortedIDs, experts: gate.packed.dim(0), tileRows: planTileRows)
+            : nil
         let hidden = try prefillGateUp.projectSorted(
             sortedInput, packed: gate.packed, scales: gate.scales, indices: sortedIDs,
             upPacked: up.packed, upScales: up.scales, limit: limit,
-            rotateOutput: downKernel.inputRotation == .hadamard32, backend: backend)
+            rotateOutput: downKernel.inputRotation == .hadamard32, backend: backend, plan: plan)
         let sortedOutput = try prefillDown.projectSorted(
-            hidden, packed: down.packed, scales: down.scales, indices: sortedIDs, backend: backend)
+            hidden, packed: down.packed, scales: down.scales, indices: sortedIDs,
+            backend: backend, plan: plan)
         let restored = take(sortedOutput, inverse, axis: 0).reshaped(flat.dim(0), routes, width)
         // Match JANG's prefill contract: contributions are weighted and summed
         // in the projection dtype. Decode's F32 reduction is intentionally distinct.

@@ -40,7 +40,7 @@ public enum Qwen4ExpFusedAffineMoE {
     private static let glm5NextShape = Shape(
         inputDimensions: 4096, expertDimensions: 2048, routes: 8)
     private static let supportedShapes = [qwen4ExpShape, ornith35Shape, ornith122BShape, glm5NextShape]
-    private static let supportedBits = Set([2, 3, 4, 5, 6])
+    private static let supportedBits = Set([2, 3, 4, 5, 6, 8])
     /// 128 joins 32 and 64 for GLM-5.3, whose 2-bit expert projections are grouped at 128.
     ///
     /// Nothing in either kernel is sized by the group: it appears only as `GROUP_SIZE / VALUES_PER_PACK`
@@ -78,15 +78,219 @@ public enum Qwen4ExpFusedAffineMoE {
             && tiles(shape.inputDimensions, up.bits, up.groupSize)
             && tiles(shape.expertDimensions, down.bits, down.groupSize)
     }
-    /// Decode and native-MTP verification only. A single decode token is one
-    /// row; native MTP verifies the current token plus at most three drafts.
-    /// Larger prompt/prefill batches deliberately stay on the generic path.
-    private static let maximumRows = 4
+    /// Decode and native-MTP verification (up to 4 rows; wider DFlash2 verify blocks
+    /// stay on MLX's batched SwitchGLU where cross-row expert reuse wins on JANG_4M/6M).
+    private static let maximumRows: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE_MAX_ROWS"),
+            let value = Int(raw), value > 0
+        {
+            return value
+        }
+        return 4
+    }()
+
+    private static let ornith35SwitchGLUMinRows: Int = {
+        if let raw = RuntimeEnvironment.value("VMLX_QWEN4_ORNITH35_SWITCHGLU_MIN_ROWS"),
+            let value = Int(raw), value >= 2
+        {
+            return value
+        }
+        return 4
+    }()
 
     private static let enabled: Bool = {
         let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE") ?? "1"
         return raw != "0" && raw.lowercased() != "false"
     }()
+
+    private static let q4FastEnabled: Bool = {
+        let raw = RuntimeEnvironment.value("VMLX_QWEN4_EXP_FUSED_AFFINE_MOE_Q4_FAST") ?? "1"
+        return raw != "0" && raw.lowercased() != "false"
+    }()
+
+    // METAL-ONLY: case 2. Single-pass 4-bit Q4 `gate + up + SwiGLU` kernel (4 SGs/TG x 2 cols/SG
+    // = 8 cols/TG, `uint2` 64-bit weight loads = 16 nibbles/iter, 50% fewer scale/bias loads,
+    // reads `x` once for both gate and up across 2 output columns -> 4x fewer x loads on M1-M5).
+    private static let pairKernelQ4Fast = MLXFast.metalKernel(
+        name: "vmlx_qwen4_q4_pair_swiglu_fast_v2",
+        inputNames: ["x", "gw", "gs", "gb", "uw", "us", "ub", "inds", "lim"],
+        outputNames: ["act"],
+        source: """
+            const uint route_row = threadgroup_position_in_grid.y;
+            const uint row = route_row / uint(ROUTES);
+            const uint k = route_row % uint(ROUTES);
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            const uint col0 = threadgroup_position_in_grid.x * 8u + uint(sg) * 2u;
+            if (col0 >= uint(EXPERT_DIM)) return;
+
+            const uint e = uint(inds[route_row]);
+            constexpr uint K_PACKED_2 = uint(INPUT_DIM) / 16u;
+            constexpr uint KSG = uint(INPUT_DIM) / uint(GROUP_SIZE);
+            constexpr uint K_STEPS = uint(INPUT_DIM) / 512u;
+            const device uint2* gw2 = reinterpret_cast<const device uint2*>(gw);
+            const device uint2* uw2 = reinterpret_cast<const device uint2*>(uw);
+            const size_t e_wbase = (size_t(e) * uint(EXPERT_DIM) + size_t(col0)) * K_PACKED_2;
+            const size_t e_sbase = (size_t(e) * uint(EXPERT_DIM) + size_t(col0)) * KSG;
+            const device vec<T, 4>* xp_base = reinterpret_cast<const device vec<T, 4>*>(x + size_t(row) * uint(INPUT_DIM));
+
+            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+            for (uint ks = 0u; ks < K_STEPS; ++ks) {
+              const uint w2_idx = ks * 32u + uint(lane);
+              const uint g_idx = (w2_idx * 16u) / uint(GROUP_SIZE);
+              const vec<T, 4> a0 = xp_base[w2_idx * 4u + 0u];
+              const vec<T, 4> a1 = xp_base[w2_idx * 4u + 1u];
+              const vec<T, 4> a2 = xp_base[w2_idx * 4u + 2u];
+              const vec<T, 4> a3 = xp_base[w2_idx * 4u + 3u];
+              const float x0 = float(a0.x), x1 = float(a0.y), x2 = float(a0.z), x3 = float(a0.w);
+              const float x4 = float(a1.x), x5 = float(a1.y), x6 = float(a1.z), x7 = float(a1.w);
+              const float x8 = float(a2.x), x9 = float(a2.y), x10 = float(a2.z), x11 = float(a2.w);
+              const float x12 = float(a3.x), x13 = float(a3.y), x14 = float(a3.z), x15 = float(a3.w);
+              const float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
+                               + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+
+              const size_t w0 = e_wbase + size_t(w2_idx);
+              const size_t s0 = e_sbase + size_t(g_idx);
+              {
+                const uint2 gww = gw2[w0];
+                const float d0 = fma(float((gww.x >> 0u) & 15u), x0, fma(float((gww.x >> 4u) & 15u), x1,
+                                 fma(float((gww.x >> 8u) & 15u), x2, fma(float((gww.x >> 12u) & 15u), x3,
+                                 fma(float((gww.x >> 16u) & 15u), x4, fma(float((gww.x >> 20u) & 15u), x5,
+                                 fma(float((gww.x >> 24u) & 15u), x6, float((gww.x >> 28u) & 15u) * x7)))))));
+                const float d1 = fma(float((gww.y >> 0u) & 15u), x8, fma(float((gww.y >> 4u) & 15u), x9,
+                                 fma(float((gww.y >> 8u) & 15u), x10, fma(float((gww.y >> 12u) & 15u), x11,
+                                 fma(float((gww.y >> 16u) & 15u), x12, fma(float((gww.y >> 20u) & 15u), x13,
+                                 fma(float((gww.y >> 24u) & 15u), x14, float((gww.y >> 28u) & 15u) * x15)))))));
+                g0 = fma(float(gs[s0]), d0 + d1, fma(float(gb[s0]), xsum, g0));
+                const uint2 uww = uw2[w0];
+                const float e0 = fma(float((uww.x >> 0u) & 15u), x0, fma(float((uww.x >> 4u) & 15u), x1,
+                                 fma(float((uww.x >> 8u) & 15u), x2, fma(float((uww.x >> 12u) & 15u), x3,
+                                 fma(float((uww.x >> 16u) & 15u), x4, fma(float((uww.x >> 20u) & 15u), x5,
+                                 fma(float((uww.x >> 24u) & 15u), x6, float((uww.x >> 28u) & 15u) * x7)))))));
+                const float e1 = fma(float((uww.y >> 0u) & 15u), x8, fma(float((uww.y >> 4u) & 15u), x9,
+                                 fma(float((uww.y >> 8u) & 15u), x10, fma(float((uww.y >> 12u) & 15u), x11,
+                                 fma(float((uww.y >> 16u) & 15u), x12, fma(float((uww.y >> 20u) & 15u), x13,
+                                 fma(float((uww.y >> 24u) & 15u), x14, float((uww.y >> 28u) & 15u) * x15)))))));
+                u0 = fma(float(us[s0]), e0 + e1, fma(float(ub[s0]), xsum, u0));
+              }
+              if (col0 + 1u < uint(EXPERT_DIM)) {
+                const size_t w1 = w0 + K_PACKED_2;
+                const size_t s1 = s0 + KSG;
+                const uint2 gww = gw2[w1];
+                const float d0 = fma(float((gww.x >> 0u) & 15u), x0, fma(float((gww.x >> 4u) & 15u), x1,
+                                 fma(float((gww.x >> 8u) & 15u), x2, fma(float((gww.x >> 12u) & 15u), x3,
+                                 fma(float((gww.x >> 16u) & 15u), x4, fma(float((gww.x >> 20u) & 15u), x5,
+                                 fma(float((gww.x >> 24u) & 15u), x6, float((gww.x >> 28u) & 15u) * x7)))))));
+                const float d1 = fma(float((gww.y >> 0u) & 15u), x8, fma(float((gww.y >> 4u) & 15u), x9,
+                                 fma(float((gww.y >> 8u) & 15u), x10, fma(float((gww.y >> 12u) & 15u), x11,
+                                 fma(float((gww.y >> 16u) & 15u), x12, fma(float((gww.y >> 20u) & 15u), x13,
+                                 fma(float((gww.y >> 24u) & 15u), x14, float((gww.y >> 28u) & 15u) * x15)))))));
+                g1 = fma(float(gs[s1]), d0 + d1, fma(float(gb[s1]), xsum, g1));
+                const uint2 uww = uw2[w1];
+                const float e0 = fma(float((uww.x >> 0u) & 15u), x0, fma(float((uww.x >> 4u) & 15u), x1,
+                                 fma(float((uww.x >> 8u) & 15u), x2, fma(float((uww.x >> 12u) & 15u), x3,
+                                 fma(float((uww.x >> 16u) & 15u), x4, fma(float((uww.x >> 20u) & 15u), x5,
+                                 fma(float((uww.x >> 24u) & 15u), x6, float((uww.x >> 28u) & 15u) * x7)))))));
+                const float e1 = fma(float((uww.y >> 0u) & 15u), x8, fma(float((uww.y >> 4u) & 15u), x9,
+                                 fma(float((uww.y >> 8u) & 15u), x10, fma(float((uww.y >> 12u) & 15u), x11,
+                                 fma(float((uww.y >> 16u) & 15u), x12, fma(float((uww.y >> 20u) & 15u), x13,
+                                 fma(float((uww.y >> 24u) & 15u), x14, float((uww.y >> 28u) & 15u) * x15)))))));
+                u1 = fma(float(us[s1]), e0 + e1, fma(float(ub[s1]), xsum, u1));
+              }
+            }
+            g0 = simd_sum(g0); u0 = simd_sum(u0);
+            g1 = simd_sum(g1); u1 = simd_sum(u1);
+            if (lane == 0u) {
+              float gv0 = float(T(g0)), uv0 = float(T(u0));
+              float gv1 = float(T(g1)), uv1 = float(T(u1));
+              if (CLAMP) {
+                const float L = float(lim[0]);
+                gv0 = metal::min(gv0, L); uv0 = metal::clamp(uv0, -L, L);
+                gv1 = metal::min(gv1, L); uv1 = metal::clamp(uv1, -L, L);
+              }
+              const size_t ob = size_t(route_row) * uint(EXPERT_DIM) + size_t(col0);
+              act[ob] = T((gv0 / (1.0f + metal::fast::exp(-gv0))) * uv0);
+              if (col0 + 1u < uint(EXPERT_DIM)) {
+                act[ob + 1u] = T((gv1 / (1.0f + metal::fast::exp(-gv1))) * uv1);
+              }
+            }
+            """,
+        ensureRowContiguous: true)
+
+    // METAL-ONLY: case 2. 4-col/SG (16 cols/TG) Q4 weighted down reduction (`uint2` 64-bit loads,
+    // 4x fewer activation loads and 2x fewer scale/bias loads per output dim on M1-M5).
+    private static let downKernelQ4Fast = MLXFast.metalKernel(
+        name: "vmlx_qwen4_q4_weighted_down_fast_v2",
+        inputNames: ["act", "dw", "ds", "db", "inds", "scores"],
+        outputNames: ["out"],
+        source: """
+            const uint row = threadgroup_position_in_grid.y;
+            const ushort lane = thread_index_in_simdgroup;
+            const ushort sg = simdgroup_index_in_threadgroup;
+            const uint col0 = threadgroup_position_in_grid.x * 16u + uint(sg) * 4u;
+            if (col0 >= uint(INPUT_DIM)) return;
+
+            constexpr uint K_PACKED_2 = uint(EXPERT_DIM) / 16u;
+            constexpr uint KSG = uint(EXPERT_DIM) / uint(GROUP_SIZE);
+            constexpr uint K_STEPS = uint(EXPERT_DIM) / 512u;
+            const device uint2* dw2 = reinterpret_cast<const device uint2*>(dw);
+            float weighted[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            for (uint k = 0u; k < uint(ROUTES); ++k) {
+              const uint e = uint(inds[row * uint(ROUTES) + k]);
+              const float sc_r = float(scores[row * uint(ROUTES) + k]);
+              const size_t e_wbase = (size_t(e) * uint(INPUT_DIM) + size_t(col0)) * K_PACKED_2;
+              const size_t e_sbase = (size_t(e) * uint(INPUT_DIM) + size_t(col0)) * KSG;
+              const device vec<T, 4>* ap_base = reinterpret_cast<const device vec<T, 4>*>(
+                  act + (size_t(row) * uint(ROUTES) + k) * uint(EXPERT_DIM));
+
+              float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+              for (uint ks = 0u; ks < K_STEPS; ++ks) {
+                const uint w2_idx = ks * 32u + uint(lane);
+                const uint g_idx = (w2_idx * 16u) / uint(GROUP_SIZE);
+                const vec<T, 4> a0 = ap_base[w2_idx * 4u + 0u];
+                const vec<T, 4> a1 = ap_base[w2_idx * 4u + 1u];
+                const vec<T, 4> a2 = ap_base[w2_idx * 4u + 2u];
+                const vec<T, 4> a3 = ap_base[w2_idx * 4u + 3u];
+                const float x0 = float(a0.x), x1 = float(a0.y), x2 = float(a0.z), x3 = float(a0.w);
+                const float x4 = float(a1.x), x5 = float(a1.y), x6 = float(a1.z), x7 = float(a1.w);
+                const float x8 = float(a2.x), x9 = float(a2.y), x10 = float(a2.z), x11 = float(a2.w);
+                const float x12 = float(a3.x), x13 = float(a3.y), x14 = float(a3.z), x15 = float(a3.w);
+                const float xsum = ((x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7))
+                                 + ((x8 + x9 + x10 + x11) + (x12 + x13 + x14 + x15));
+
+                #pragma clang loop unroll(full)
+                for (uint c = 0u; c < 4u; ++c) {
+                  if (col0 + c < uint(INPUT_DIM)) {
+                    const size_t w_off = e_wbase + size_t(c) * K_PACKED_2 + size_t(w2_idx);
+                    const size_t s_off = e_sbase + size_t(c) * KSG + size_t(g_idx);
+                    const uint2 dww = dw2[w_off];
+                    const float d0 = fma(float((dww.x >> 0u) & 15u), x0, fma(float((dww.x >> 4u) & 15u), x1,
+                                     fma(float((dww.x >> 8u) & 15u), x2, fma(float((dww.x >> 12u) & 15u), x3,
+                                     fma(float((dww.x >> 16u) & 15u), x4, fma(float((dww.x >> 20u) & 15u), x5,
+                                     fma(float((dww.x >> 24u) & 15u), x6, float((dww.x >> 28u) & 15u) * x7)))))));
+                    const float d1 = fma(float((dww.y >> 0u) & 15u), x8, fma(float((dww.y >> 4u) & 15u), x9,
+                                     fma(float((dww.y >> 8u) & 15u), x10, fma(float((dww.y >> 12u) & 15u), x11,
+                                     fma(float((dww.y >> 16u) & 15u), x12, fma(float((dww.y >> 20u) & 15u), x13,
+                                     fma(float((dww.y >> 24u) & 15u), x14, float((dww.y >> 28u) & 15u) * x15)))))));
+                    acc[c] = fma(float(ds[s_off]), d0 + d1, fma(float(db[s_off]), xsum, acc[c]));
+                  }
+                }
+              }
+              #pragma clang loop unroll(full)
+              for (uint c = 0u; c < 4u; ++c) {
+                weighted[c] = fma(sc_r, simd_sum(acc[c]), weighted[c]);
+              }
+            }
+            if (lane == 0u) {
+              const size_t ob = size_t(row) * uint(INPUT_DIM) + size_t(col0);
+              if (col0 + 0u < uint(INPUT_DIM)) out[ob + 0u] = T(weighted[0]);
+              if (col0 + 1u < uint(INPUT_DIM)) out[ob + 1u] = T(weighted[1]);
+              if (col0 + 2u < uint(INPUT_DIM)) out[ob + 2u] = T(weighted[2]);
+              if (col0 + 3u < uint(INPUT_DIM)) out[ob + 3u] = T(weighted[3]);
+            }
+            """,
+        ensureRowContiguous: true)
 
     // METAL-ONLY: case 2. Metal kernel; the generic `SwitchGLU` path computes the same with
     // MLX ops, but `SwitchGLU.qwen4ExpReduced` (on unless `VMLX_QWEN4_EXP_FUSED_AFFINE_MOE=0`)
@@ -140,10 +344,23 @@ public enum Qwen4ExpFusedAffineMoE {
               uint xbase = pack_idx * G_VALUES_PER_PACK;
               float qsg = 0.0f;
               float xs = 0.0f;
-              for (uint j = 0; j < G_VALUES_PER_PACK; ++j) {
-                float xv = float(x[row * INPUT_DIM + xbase + j]);
-                xs += xv;
-                qsg += xv * float((gwrd >> (G_BITS * j)) & G_CODE_MASK);
+              if (G_BITS == 4 && sizeof(T) == 2) {
+                const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase);
+                const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase + 4u);
+                const float f0 = float(x0.x), f1 = float(x0.y), f2 = float(x0.z), f3 = float(x0.w);
+                const float f4 = float(x1.x), f5 = float(x1.y), f6 = float(x1.z), f7 = float(x1.w);
+                xs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
+                const uint w32 = uint(gwrd);
+                qsg = fma(f0, float(w32 & 15u), fma(f1, float((w32 >> 4u) & 15u),
+                      fma(f2, float((w32 >> 8u) & 15u), fma(f3, float((w32 >> 12u) & 15u),
+                      fma(f4, float((w32 >> 16u) & 15u), fma(f5, float((w32 >> 20u) & 15u),
+                      fma(f6, float((w32 >> 24u) & 15u), f7 * float((w32 >> 28u) & 15u))))))));
+              } else {
+                for (uint j = 0; j < G_VALUES_PER_PACK; ++j) {
+                  float xv = float(x[row * INPUT_DIM + xbase + j]);
+                  xs += xv;
+                  qsg += xv * float((gwrd >> (G_BITS * j)) & G_CODE_MASK);
+                }
               }
               gacc += gsc * qsg + gbi * xs;
             }
@@ -164,10 +381,23 @@ public enum Qwen4ExpFusedAffineMoE {
               uint xbase = pack_idx * U_VALUES_PER_PACK;
               float qsu = 0.0f;
               float xs = 0.0f;
-              for (uint j = 0; j < U_VALUES_PER_PACK; ++j) {
-                float xv = float(x[row * INPUT_DIM + xbase + j]);
-                xs += xv;
-                qsu += xv * float((uwrd >> (U_BITS * j)) & U_CODE_MASK);
+              if (U_BITS == 4 && sizeof(T) == 2) {
+                const vec<T, 4> x0 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase);
+                const vec<T, 4> x1 = *reinterpret_cast<const device vec<T, 4>*>(x + row * INPUT_DIM + xbase + 4u);
+                const float f0 = float(x0.x), f1 = float(x0.y), f2 = float(x0.z), f3 = float(x0.w);
+                const float f4 = float(x1.x), f5 = float(x1.y), f6 = float(x1.z), f7 = float(x1.w);
+                xs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
+                const uint w32 = uint(uwrd);
+                qsu = fma(f0, float(w32 & 15u), fma(f1, float((w32 >> 4u) & 15u),
+                      fma(f2, float((w32 >> 8u) & 15u), fma(f3, float((w32 >> 12u) & 15u),
+                      fma(f4, float((w32 >> 16u) & 15u), fma(f5, float((w32 >> 20u) & 15u),
+                      fma(f6, float((w32 >> 24u) & 15u), f7 * float((w32 >> 28u) & 15u))))))));
+              } else {
+                for (uint j = 0; j < U_VALUES_PER_PACK; ++j) {
+                  float xv = float(x[row * INPUT_DIM + xbase + j]);
+                  xs += xv;
+                  qsu += xv * float((uwrd >> (U_BITS * j)) & U_CODE_MASK);
+                }
               }
               uacc += usc * qsu + ubi * xs;
             }
@@ -244,10 +474,23 @@ public enum Qwen4ExpFusedAffineMoE {
                     + pack_idx * VALUES_PER_PACK;
                 float qs = 0.0f;
                 float xs = 0.0f;
-                for (uint j = 0; j < VALUES_PER_PACK; ++j) {
-                  float av = float(act[abase + j]);
-                  xs += av;
-                  qs += av * float((wrd >> (BITS * j)) & CODE_MASK);
+                if (BITS == 4 && sizeof(T) == 2) {
+                  const vec<T, 4> a0 = *reinterpret_cast<const device vec<T, 4>*>(act + abase);
+                  const vec<T, 4> a1 = *reinterpret_cast<const device vec<T, 4>*>(act + abase + 4u);
+                  const float f0 = float(a0.x), f1 = float(a0.y), f2 = float(a0.z), f3 = float(a0.w);
+                  const float f4 = float(a1.x), f5 = float(a1.y), f6 = float(a1.z), f7 = float(a1.w);
+                  xs = ((f0 + f1) + (f2 + f3)) + ((f4 + f5) + (f6 + f7));
+                  const uint w32 = uint(wrd);
+                  qs = fma(f0, float(w32 & 15u), fma(f1, float((w32 >> 4u) & 15u),
+                       fma(f2, float((w32 >> 8u) & 15u), fma(f3, float((w32 >> 12u) & 15u),
+                       fma(f4, float((w32 >> 16u) & 15u), fma(f5, float((w32 >> 20u) & 15u),
+                       fma(f6, float((w32 >> 24u) & 15u), f7 * float((w32 >> 28u) & 15u))))))));
+                } else {
+                  for (uint j = 0; j < VALUES_PER_PACK; ++j) {
+                    float av = float(act[abase + j]);
+                    xs += av;
+                    qs += av * float((wrd >> (BITS * j)) & CODE_MASK);
+                  }
                 }
                 acc += sc * qs + bi * xs;
               }
@@ -275,7 +518,7 @@ public enum Qwen4ExpFusedAffineMoE {
         defer { reportLock.unlock() }
         guard !didReportConstructionRejection else { return }
         didReportConstructionRejection = true
-        FileHandle.standardError.write(
+        RuntimeDiagnostics.write(
             Data(
                 ("[Qwen4Exp] fused_affine_moe_decode=construction_rejected"
                     + " gate=\(gate.inputDims)x\(gate.outputDims):\(gate.bits)b:g\(gate.groupSize):\(gate.mode):\(gate.weight.dtype):\(gate.scales.dtype):\(String(describing: gate.biases?.dtype))"
@@ -291,7 +534,7 @@ public enum Qwen4ExpFusedAffineMoE {
         defer { reportLock.unlock() }
         guard !didReportInvocationRejection else { return }
         didReportInvocationRejection = true
-        FileHandle.standardError.write(
+        RuntimeDiagnostics.write(
             Data(
                 ("[Qwen4Exp] fused_affine_moe_decode=invocation_rejected"
                     + " input=\(input.shape):\(input.dtype):size\(input.size)"
@@ -315,7 +558,7 @@ public enum Qwen4ExpFusedAffineMoE {
         diag += " affine_metadata=bf16_or_f16 router_scores=bf16_or_f32"
         diag += " accumulator=float32"
         diag += " weighted_down=true\n"
-        FileHandle.standardError.write(Data(diag.utf8))
+        RuntimeDiagnostics.write(Data(diag.utf8))
     }
 
     private static func supports(_ projection: QuantizedSwitchLinear) -> Bool {
@@ -412,11 +655,21 @@ public enum Qwen4ExpFusedAffineMoE {
             // verify enters the same scope; without it a 2-row verify fell back to the generic gather +
             // BF16 sum and differed from AR in the MoE output (Ornith 122B 4M, layer 9).
             // Keep ordinary prefill and other model geometries on their existing routes.
-            let rowLimit =
-                [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
-                    && FlashVerificationScope.usesRowExactVerification(
-                        inputShape: input.shape, site: "moe")
-                ? 8 : maximumRows
+            let isSpeculativeDFlash2 =
+                DFlash2TreeScope.current != nil || MultiRowDecodeAttention.speculativeScope
+            let isBatchedDecode =
+                input.ndim == 3 && input.dim(0) >= 2 && input.dim(1) == 1
+            let rowLimit: Int
+            if isSpeculativeDFlash2 || isBatchedDecode {
+                rowLimit = max(16, maximumRows)
+            } else if [qwen4ExpShape, ornith35Shape, ornith122BShape].contains(shape)
+                && FlashVerificationScope.usesRowExactVerification(
+                    inputShape: input.shape, site: "moe")
+            {
+                rowLimit = 8
+            } else {
+                rowLimit = maximumRows
+            }
             guard input.dtype == .bfloat16,
                 scores.dtype == .bfloat16 || scores.dtype == .float32,
                 rows >= 1, rows <= rowLimit,
@@ -431,49 +684,126 @@ public enum Qwen4ExpFusedAffineMoE {
                 return nil
             }
 
+            if (isSpeculativeDFlash2 || isBatchedDecode),
+                shape == ornith35Shape,
+                rows >= ornith35SwitchGLUMinRows,
+                RuntimeEnvironment.value("VMLX_QWEN4_GROUPED_AFFINE_MOE") != "1",
+                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe")
+            {
+                return nil
+            }
+
+            if (isSpeculativeDFlash2 || isBatchedDecode), rows >= 2,
+                !FlashVerificationScope.usesRowExactVerification(inputShape: input.shape, site: "moe"),
+                let grouped = Qwen4ExpGroupedAffineMoE.reduce(
+                    input: input, indices: indices, scores: scores,
+                    gateWeight: gateWeight, gateScales: gateScales, gateBiases: gateBiases,
+                    gateBits: gateUpBits, gateGroupSize: gateGroupSize,
+                    upWeight: upWeight, upScales: upScales, upBiases: upBiases,
+                    upBits: upBits, upGroupSize: upGroupSize,
+                    downWeight: downWeight, downScales: downScales, downBiases: downBiases,
+                    downBits: downBits, downGroupSize: downGroupSize,
+                    inputDim: shape.inputDimensions, expertDim: shape.expertDimensions,
+                    routes: shape.routes, swigluLimit: swigluLimit, limitArray: limitArray,
+                    minNAXRows: isBatchedDecode ? 8 : 12)
+            {
+                reportActivation(shape: shape, rows: rows)
+                return grouped
+            }
+
             let pairShape =
                 Array(input.shape.dropLast())
                 + [shape.routes, shape.expertDimensions]
-            let pair = pairKernel(
-                [
-                    input,
-                    gateWeight, gateScales, gateBiases,
-                    upWeight, upScales, upBiases,
-                    indices, limitArray,
-                ],
-                template: [
-                    ("T", input.dtype),
-                    ("CLAMP", swigluLimit != nil ? 1 : 0),
-                    ("G_BITS", gateUpBits),
-                    ("U_BITS", upBits),
-                    ("G_GROUP_SIZE", gateGroupSize),
-                    ("U_GROUP_SIZE", upGroupSize),
-                    ("INPUT_DIM", shape.inputDimensions),
-                    ("EXPERT_DIM", shape.expertDimensions),
-                    ("ROUTES", shape.routes),
-                ],
-                grid: (32 * rows * shape.expertDimensions * shape.routes, 1, 1),
-                threadGroup: (128, 1, 1),
-                outputShapes: [pairShape],
-                outputDTypes: [input.dtype])[0]
-            let output = downKernel(
-                [
-                    pair,
-                    downWeight, downScales, downBiases,
-                    indices, scores,
-                ],
-                template: [
-                    ("T", input.dtype),
-                    ("BITS", downBits),
-                    ("GROUP_SIZE", downGroupSize),
-                    ("INPUT_DIM", shape.inputDimensions),
-                    ("EXPERT_DIM", shape.expertDimensions),
-                    ("ROUTES", shape.routes),
-                ],
-                grid: (32 * rows * shape.inputDimensions, 1, 1),
-                threadGroup: (128, 1, 1),
-                outputShapes: [input.shape],
-                outputDTypes: [input.dtype])[0]
+            let useQ4Fast = q4FastEnabled
+                && gateUpBits == 4 && upBits == 4 && downBits == 4
+                && gateGroupSize == upGroupSize
+                && (gateGroupSize == 64 || gateGroupSize == 128)
+                && (downGroupSize == 64 || downGroupSize == 128)
+                && shape.inputDimensions % 512 == 0
+                && shape.expertDimensions % 512 == 0
+            let pair: MLXArray
+            let output: MLXArray
+            if useQ4Fast {
+                let pairGridX = ((shape.expertDimensions + 7) / 8) * 128
+                pair = pairKernelQ4Fast(
+                    [
+                        input,
+                        gateWeight, gateScales, gateBiases,
+                        upWeight, upScales, upBiases,
+                        indices, limitArray,
+                    ],
+                    template: [
+                        ("T", input.dtype),
+                        ("CLAMP", swigluLimit != nil ? 1 : 0),
+                        ("GROUP_SIZE", gateGroupSize),
+                        ("INPUT_DIM", shape.inputDimensions),
+                        ("EXPERT_DIM", shape.expertDimensions),
+                        ("ROUTES", shape.routes),
+                    ],
+                    grid: (pairGridX, rows * shape.routes, 1),
+                    threadGroup: (128, 1, 1),
+                    outputShapes: [pairShape],
+                    outputDTypes: [input.dtype])[0]
+                let downGridX = ((shape.inputDimensions + 15) / 16) * 128
+                output = downKernelQ4Fast(
+                    [
+                        pair,
+                        downWeight, downScales, downBiases,
+                        indices, scores,
+                    ],
+                    template: [
+                        ("T", input.dtype),
+                        ("GROUP_SIZE", downGroupSize),
+                        ("INPUT_DIM", shape.inputDimensions),
+                        ("EXPERT_DIM", shape.expertDimensions),
+                        ("ROUTES", shape.routes),
+                    ],
+                    grid: (downGridX, rows, 1),
+                    threadGroup: (128, 1, 1),
+                    outputShapes: [input.shape],
+                    outputDTypes: [input.dtype])[0]
+            } else {
+                pair = pairKernel(
+                    [
+                        input,
+                        gateWeight, gateScales, gateBiases,
+                        upWeight, upScales, upBiases,
+                        indices, limitArray,
+                    ],
+                    template: [
+                        ("T", input.dtype),
+                        ("CLAMP", swigluLimit != nil ? 1 : 0),
+                        ("G_BITS", gateUpBits),
+                        ("U_BITS", upBits),
+                        ("G_GROUP_SIZE", gateGroupSize),
+                        ("U_GROUP_SIZE", upGroupSize),
+                        ("INPUT_DIM", shape.inputDimensions),
+                        ("EXPERT_DIM", shape.expertDimensions),
+                        ("ROUTES", shape.routes),
+                    ],
+                    grid: (32 * rows * shape.expertDimensions * shape.routes, 1, 1),
+                    threadGroup: (128, 1, 1),
+                    outputShapes: [pairShape],
+                    outputDTypes: [input.dtype])[0]
+                output = downKernel(
+                    [
+                        pair,
+                        downWeight, downScales, downBiases,
+                        indices, scores,
+                    ],
+                    template: [
+                        ("T", input.dtype),
+                        ("BITS", downBits),
+                        ("GROUP_SIZE", downGroupSize),
+                        ("INPUT_DIM", shape.inputDimensions),
+                        ("EXPERT_DIM", shape.expertDimensions),
+                        ("ROUTES", shape.routes),
+                    ],
+                    grid: (32 * rows * shape.inputDimensions, 1, 1),
+                    threadGroup: (128, 1, 1),
+                    outputShapes: [input.shape],
+                    outputDTypes: [input.dtype])[0]
+            }
 
             reportActivation(shape: shape, rows: rows)
             return output

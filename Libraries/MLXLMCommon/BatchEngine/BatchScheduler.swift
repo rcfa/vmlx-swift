@@ -78,6 +78,10 @@ struct BatchSlot {
     /// any generated token is fed back into the model. Cache stores use this,
     /// not the live decode cache, because coordinator keys are prompt-only.
     var promptCacheSnapshot: [KVCache]?
+
+    /// Aligned prefill (`AlignedPrefillPrefix.swift`): this request's absolute chunk cuts and store boundary (MiniMax-M3);
+    /// nil for every other model.
+    var alignedPrefillPlan: AlignedPrefillPlan?
     var appendOnlyPromptCheckpoint: AppendOnlyPromptCheckpoint?
     var appendOnlyDiskSeed: AppendOnlyPromptCheckpoint?
 
@@ -196,6 +200,28 @@ struct BatchSlot {
     /// finished in `finishSlot`.
     var nanTrace: NaNLogitsTrace?
 
+    /// Cached decode-compatibility grouping key (kvMode + per-layer cache types).
+    /// Computed once on first lookup and invalidated only when `maybeCompressSlotCache`
+    /// mutates `cache` (avoids `B * L` `String(reflecting:)` calls on every decode step).
+    var cachedCompatibilityKey: String? = nil
+
+    /// Token sampled on the previous decode step whose GPU readback (`item(Int.self)`)
+    /// is deferred by 1 step so step `k` runs on the GPU while step `k-1` is retired on CPU.
+    var pendingOutputToken: MLXArray? = nil
+
+    /// Set when a non-trimmable hybrid cache forwarded an EOS token during 1-step
+    /// double-buffered lookahead so `finishSlot` keys the post-answer cache accurately.
+    var forwardedEOSTokenID: Int? = nil
+
+    /// Whether `stepPrefill` has already executed the one-time prefix cache lookup for this slot.
+    var prefillCacheLookupDone: Bool = false
+
+    /// Remaining prompt input awaiting chunked prefill when interleaved with active decode slots.
+    var pendingPrefillInput: LMInput? = nil
+
+    /// Whether prefill began from a genuinely cold zero-offset cache covering the entire prompt.
+    var canonicalPrefillStart: Bool = false
+
     // MARK: - Sampling
 
     /// Sample a token from logits, applying processor and sampler.
@@ -247,8 +273,9 @@ extension BatchSlot {
         self.sampler = request.parameters.sampler()
         self.processor = request.parameters.processor()
         self.stopTokenIDs = stopTokenIDs
-        self.maxTokens = MetalLiveBufferGuard.clampedMaxTokens(
+        MetalLiveBufferGuard.reportProjectedBufferPressure(
             requested: request.parameters.maxTokens, cache: cache)
+        self.maxTokens = request.parameters.maxTokens
         self.cache = cache
         self.promptCacheSnapshot = nil
         self.diskSeedSnapshot = nil
@@ -262,6 +289,7 @@ extension BatchSlot {
         self.generatedTokenIds = []
         self.disablesGeneratedCacheBoundary =
             request.input.toolSchemas?.isEmpty == false
+            && !(model is ToolCallTurnBoundaryModel)
         self.promptTokenCount = request.input.text.tokens.size
         self.prefillStartTime = Date()
         self.prefillStepSize = request.parameters.prefillStepSize

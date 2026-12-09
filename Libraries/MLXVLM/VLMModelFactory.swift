@@ -114,7 +114,7 @@ public enum VLMTypeRegistry {
 
     /// The set of model type strings supported by the VLM factory.
     /// Use this to check if a model_type from config.json is a known VLM architecture.
-    public static let supportedModelTypes: Set<String> = Set(_creators.keys)
+    public static let supportedModelTypes: Set<String> = Set(_creators.keys).union([JangLoader.prismHadamardModelType])
 
     /// Shared instance with default model types.
     public static let shared: ModelTypeRegistry = .init(creators: _creators)
@@ -150,6 +150,7 @@ public enum VLMTypeRegistry {
             return try Qwen35(configuration, requesting: requesting)
         },
         "qwen4_exp": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
+        "qwen4_moe": createSelecting(Qwen4ExpConfiguration.self, Qwen4Exp.init(_:requesting:)),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "muse_glimmer": createSelecting(MuseGlimmerConfiguration.self, MuseGlimmer.init(_:requesting:)),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
@@ -164,6 +165,10 @@ public enum VLMTypeRegistry {
         // both keys to the same dispatch.
         "ministral3": dispatchMistral3VLM,
         "lfm2_vl": create(LFM2VLConfiguration.self, LFM2VL.init),
+        "lfm3_vl": create(LFM3VLConfiguration.self, LFM3VL.init),
+        // LFM3-Audio / LFM3-Omni: speech input (and Omni vision) into the LFM3 decoder.
+        "lfm3_audio": create(LFM3OmniConfiguration.self, LFM3Omni.init),
+        "lfm3_omni": create(LFM3OmniConfiguration.self, LFM3Omni.init),
             "apertus1p5": create(Apertus1p5Configuration.self, Apertus1p5.init),
         "lfm2-vl": create(LFM2VLConfiguration.self, LFM2VL.init),
         "glm_ocr": create(GlmOcrConfiguration.self, GlmOcr.init),
@@ -181,6 +186,8 @@ public enum VLMTypeRegistry {
         "NemotronH_Nano_Omni_Reasoning_V3":
             create(NemotronHOmniConfiguration.self, NemotronHOmni.init),
         "zaya1_vl": dispatchZaya1VL,
+        "bailing_moe_v3_vl": createSelecting(
+            BailingMoeV3VLConfiguration.self, BailingMoeV3VL.init(_:requesting:)),
     ]
 
     private static func dispatchZaya1VL(data: Data, requesting: Set<ModelRuntimeRequestModality>? = nil)
@@ -260,12 +267,20 @@ public enum VLMProcessorTypeRegistry {
             "NemotronH_Nano_Omni_Reasoning_V3": "NemotronHOmniProcessor",
             "nemotron_h_omni": "NemotronHOmniProcessor",
             "minicpmv4_7": "MiniCPMV47Processor",
+            "lfm3_vl": "Lfm3VlProcessor",
+            // LFM3-Audio's preprocessor_config.json (read first) has no processor_class.
+            "lfm3_audio": "Lfm3AudioProcessor",
+            "lfm3_omni": "Lfm3OmniProcessor",
+            "bailing_moe_v3_vl": "BailingMM2Processor",
         ]
         return processorTypeOverrides[modelType] ?? declaredProcessorType
     }
 
     /// Shared instance with default processor types.
+    #if canImport(CoreImage) && canImport(AVFoundation) && canImport(Accelerate)
     public static let shared: ProcessorTypeRegistry = .init(creators: [
+        "BailingMM2Processor": create(
+            Qwen3VLProcessorConfiguration.self, BailingMM2Processor.init),
         "MiMoV26Processor": { data, tokenizer in
             try MiMoV26Processor(JSONDecoder.json5().decode(MiMoV26ProcessorConfiguration.self, from: data), tokenizer: tokenizer)
         },
@@ -280,7 +295,9 @@ public enum VLMProcessorTypeRegistry {
         "Qwen2_5_VLProcessor": create(
             Qwen25VLProcessorConfiguration.self, Qwen25VLProcessor.init),
         "Qwen3VLProcessor": create(
-            Qwen3VLProcessorConfiguration.self, Qwen3VLProcessor.init),
+            Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
+        "Qwen4VLProcessor": create(
+            Qwen3VLProcessorConfiguration.self, { Qwen3VLProcessor($0, tokenizer: $1) }),
         "MiniCPMV47Processor": create(
             MiniCPMV47ProcessorConfiguration.self, MiniCPMV47Processor.init),
         "Idefics3Processor": create(
@@ -297,6 +314,20 @@ public enum VLMProcessorTypeRegistry {
             Mistral3VLMProcessorConfiguration.self, Mistral3VLMProcessor.init),
         "Lfm2VlProcessor": create(
             LFM2VLProcessorConfiguration.self, LFM2VLProcessor.init),
+        // LFM3-VL ships the transformers-v5 nested processor_config.json (image_processor /
+        // video_processor), which the Qwen3-VL configuration decodes.
+        "Lfm3VlProcessor": create(
+            Qwen3VLProcessorConfiguration.self, { LFM3VLProcessor($0, tokenizer: $1) }),
+        // LFM3-Audio ships feature settings only; LFM3-Omni adds LFM3-VL's image / video blocks.
+        "Lfm3AudioProcessor": { _, tokenizer in
+            LFM3OmniProcessor(tokenizer: tokenizer, vision: nil)
+        },
+        "Lfm3OmniProcessor": { data, tokenizer in
+            LFM3OmniProcessor(
+                tokenizer: tokenizer,
+                vision: try JSONDecoder.json5().decode(
+                    Qwen3VLProcessorConfiguration.self, from: data))
+        },
         "Apertus1p5Processor": create(
             Apertus1p5ProcessorConfiguration.self, Apertus1p5Processor.init),
         "Glm46VProcessor": create(
@@ -324,7 +355,29 @@ public enum VLMProcessorTypeRegistry {
         "Zaya1VLProcessor": create(
             Qwen25VLProcessorConfiguration.self, Zaya1VLProcessor.init),
     ])
+    #else
+    public static let shared: ProcessorTypeRegistry = .init(creators: [:])
+    #endif
 }
+
+#if !(canImport(CoreImage) && canImport(AVFoundation) && canImport(Accelerate))
+    /// The processor `VLMModelFactory` installs on a platform without Apple's media frameworks, for a
+    /// processor type that the registry does not know. It refuses every input, text-only included,
+    /// so that no prompt is ever built differently from what the bundle's own processor builds.
+    struct PreparedInputRequiredProcessor: UserInputProcessor {
+        let processorType: String
+
+        static func message(_ processorType: String) -> String {
+            "\(processorType) needs Apple's media frameworks (CoreImage, AVFoundation, Accelerate), "
+                + "which this platform lacks. Register a processor for \"\(processorType)\", "
+                + "or prepare the LMInput yourself."
+        }
+
+        func prepare(input: UserInput) async throws -> LMInput {
+            throw VLMError.processing(Self.message(processorType))
+        }
+    }
+#endif
 
 /// Registry of models and any overrides that go with them, e.g. prompt augmentation.
 /// If asked for an unknown configuration this will use the model/tokenizer as-is.
@@ -481,6 +534,10 @@ public final class VLMModelFactory: ModelFactory {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> sending ModelContext {
         let modelDirectory = configuration.modelDirectory
+        if DecisionBundle.declaresDecisionModel(at: modelDirectory) {
+            throw DecisionRuntimeError.invalid("This is a decision model; use the System One decision runtime, not chat generation")
+        }
+
         var loadTiming = ModelLoadTiming(scope: "vlm")
 
         // Load config.json once and decode for both base config and model-specific config
@@ -542,6 +599,16 @@ public final class VLMModelFactory: ModelFactory {
         if let qwen35MoEJANGHPreparation {
             configData = qwen35MoEJANGHPreparation.banks.ordinaryConfiguration
         }
+        let bailingV3JANGHPreparation =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil && qwen35JANGHPreparation == nil
+                && nemotronJANGHPreparation == nil && miniCPMJANGHPreparation == nil
+                && qwen35MoEJANGHPreparation == nil)
+            ? try BailingMoeV3VLJANGHPreparation.loadIfDeclared(
+                directory: modelDirectory, configurationData: configData)
+            : nil
+        if let bailingV3JANGHPreparation {
+            configData = bailingV3JANGHPreparation.banks.ordinaryConfiguration
+        }
         let baseConfig: BaseConfiguration
         do {
             baseConfig = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
@@ -554,7 +621,8 @@ public final class VLMModelFactory: ModelFactory {
         // bundle's config.json reports `model_type: nemotron_h` (LLM only),
         // so we override the dispatch model_type here so the VLM factory
         // routes to NemotronHOmni instead of failing or hitting the LLM path.
-        var dispatchModelType = baseConfig.modelType
+        var dispatchModelType = baseConfig.modelType == JangLoader.prismHadamardModelType
+            ? "qwen3_5" : baseConfig.modelType
         let configOmniURL = modelDirectory.appending(component: "config_omni.json")
         if FileManager.default.fileExists(atPath: configOmniURL.path) {
             dispatchModelType = "NemotronH_Nano_Omni_Reasoning_V3"
@@ -570,6 +638,7 @@ public final class VLMModelFactory: ModelFactory {
         var mergedConfigData = configData
         let jangConfigURL = modelDirectory.appending(component: "jang_config.json")
         if jangHPreparation == nil, nemotronJANGHPreparation == nil, qwen35MoEJANGHPreparation == nil,
+            bailingV3JANGHPreparation == nil,
             FileManager.default.fileExists(atPath: jangConfigURL.path),
             let jangData = try? Data(contentsOf: jangConfigURL),
             let jangJSON = try? JSONSerialization.jsonObject(with: jangData)
@@ -738,12 +807,45 @@ public final class VLMModelFactory: ModelFactory {
             status: earlyMTPStatus)
         if !loadNativeMTP {
             mergedConfigData = try NativeMTPActivation.scrubInactiveMTPConfig(mergedConfigData)
+        } else if earlyMTPStatus?.configEvidence.contains(PrismNativeMTP.evidence) == true {
+            guard var outer = try JSONSerialization.jsonObject(with: mergedConfigData) as? [String: Any],
+                var text = outer["text_config"] as? [String: Any]
+            else { throw JangLoaderError.invalidConfig("Prism MTP requires Qwen3.5 text configuration") }
+            text["mtp_num_hidden_layers"] = 1
+            outer["text_config"] = text
+            // The source pack and its lossless JANG repacks share this draft ABI.
+            outer["model_type"] = JangLoader.prismHadamardModelType
+            mergedConfigData = try JSONSerialization.data(withJSONObject: outer)
+        }
+        // A qwen4_exp bundle whose vision tower has no processor file is constructed text-only.
+        mergedConfigData = Qwen4ExpTextOnlyBundle.textOnlyConfiguration(
+            mergedConfigData, modelDirectory: modelDirectory)
+
+        let bailingV3VLPreparation: BailingMoeV3VLPreparation? =
+            (jangHPreparation == nil && qwen4JANGHPreparation == nil
+                && qwen35JANGHPreparation == nil && nemotronJANGHPreparation == nil
+                && miniCPMJANGHPreparation == nil && qwen35MoEJANGHPreparation == nil
+                && bailingV3JANGHPreparation == nil)
+            ? try BailingMoeV3VLPreparation.loadIfDeclared(
+                directory: modelDirectory,
+                configurationData: configData,
+                includeMTP: loadNativeMTP)
+            : nil
+        if let bailingV3VLPreparation {
+            mergedConfigData = bailingV3VLPreparation.ordinaryConfiguration
         }
 
         let model: LanguageModel
         do {
             if let jangHPreparation {
                 model = try jangHPreparation.construct(requesting: configuration.requestedModalities)
+            } else if let bailingV3JANGHPreparation {
+                model = try bailingV3JANGHPreparation.construct(
+                    includeMTP: loadNativeMTP,
+                    requesting: configuration.requestedModalities)
+            } else if let bailingV3VLPreparation {
+                model = try bailingV3VLPreparation.construct(
+                    requesting: configuration.requestedModalities)
             } else if let qwen4JANGHPreparation {
                 model = try qwen4JANGHPreparation.construct(
                     configurationData: mergedConfigData, requesting: configuration.requestedModalities)
@@ -813,7 +915,6 @@ public final class VLMModelFactory: ModelFactory {
 
         var mutableConfiguration = configuration
         mutableConfiguration.eosTokenIds = eosTokenIds
-
         // Detect JANG model BEFORE tool-format selection so the `capabilities.tool_parser`
         // stamp is authoritative for JANG bundles. Standard MLX models skip this and
         // jangConfig stays nil, in which case we fall through to the model_type heuristic.
@@ -860,7 +961,7 @@ public final class VLMModelFactory: ModelFactory {
                     resolvedReasoning.parser == nil
                     ? "none"
                     : (resolvedReasoning.source == .chatTemplate
-                        ? (resolvedReasoning.parser?.preservesXMLFunctionPayloads == true ? "minicpm5" : "qwen3")
+                        ? ParserResolution.templateReasoningStampName(resolvedReasoning.parser)
                         : reasoningStampFromModelType(baseConfig.modelType))
             } else if let stamp = jangConfig?.capabilities?.reasoningParser {
                 mutableConfiguration.reasoningParserName = stamp
@@ -873,7 +974,7 @@ public final class VLMModelFactory: ModelFactory {
                     resolvedReasoning.parser == nil
                     ? "none"
                     : (resolvedReasoning.source == .chatTemplate
-                        ? (resolvedReasoning.parser?.preservesXMLFunctionPayloads == true ? "minicpm5" : "qwen3")
+                        ? ParserResolution.templateReasoningStampName(resolvedReasoning.parser)
                         : reasoningStampFromModelType(baseConfig.modelType))
             }
         }
@@ -907,12 +1008,12 @@ public final class VLMModelFactory: ModelFactory {
             // gs. Without it, MXFP4 omni fell back to `jangConfig.blockSize`'s
             // default 64 instead of the actual gs=32, mis-inferring layers
             // and causing mid-prefill rmsNorm shape traps.
-            quantization: (jangHPreparation != nil || jangConfig != nil)
+            quantization: (jangHPreparation != nil || bailingV3JANGHPreparation != nil || jangConfig != nil)
                 ? baseConfig.quantizationContainer?.quantization : nil,
             perLayerQuantization: baseConfig.perLayerQuantization,
             // Custom v2 banks already have an authoritative typed contract. Keep
             // their ordinary modes explicit, bypassing legacy JANG shape inference.
-            jangConfig: jangHPreparation == nil ? jangConfig : nil,
+            jangConfig: (jangHPreparation == nil && bailingV3JANGHPreparation == nil) ? jangConfig : nil,
             loadPreservedMTP: loadNativeMTP)
         loadTiming.mark("weights")
 
@@ -934,11 +1035,25 @@ public final class VLMModelFactory: ModelFactory {
             modelType: dispatchModelType,
             declaredProcessorType: baseProcessorConfig.processorClass)
 
+        #if canImport(CoreImage) && canImport(AVFoundation) && canImport(Accelerate)
         let baseProcessor = try await processorRegistry.createModel(
             configuration: processorConfigData,
             processorType: processorType, tokenizer: tokenizer)
+        #else
+        // Every built-in processor needs Apple's media frameworks. A processor that the caller
+        // registered is used; for any other type, the model loads with a stand-in processor that
+        // refuses input, so that the caller can prepare the LMInput itself.
+        let baseProcessor: any UserInputProcessor
+        if processorRegistry.containsProcessorType(processorType) {
+            baseProcessor = try await processorRegistry.createModel(
+                configuration: processorConfigData,
+                processorType: processorType, tokenizer: tokenizer)
+        } else {
+            baseProcessor = PreparedInputRequiredProcessor(processorType: processorType)
+        }
+        #endif
         let defaultAdditionalContext = VLMDefaultContextUserInputProcessor.defaultContext(
-            capabilities: jangConfig?.capabilities)
+            capabilities: jangConfig?.capabilities, chatConfig: jangConfig?.chat)
         let needsReasoningTranslation =
             VLMDefaultContextUserInputProcessor.requiresReasoningTranslation(
                 modelType: baseConfig.modelType)
@@ -980,7 +1095,7 @@ public final class VLMModelFactory: ModelFactory {
 }
 
 /// Error wrapper that includes the filename for better error messages.
-private struct ProcessorConfigError: Error {
+struct ProcessorConfigError: Error {
     let filename: String
     let underlying: Error
 }
@@ -988,7 +1103,7 @@ private struct ProcessorConfigError: Error {
 /// Loads processor configuration, preferring preprocessor_config.json over processor_config.json.
 /// Marked async to enable parallel scheduling via async let, though the underlying I/O is synchronous.
 /// Throws ProcessorConfigError wrapping any underlying error with the filename.
-private func loadProcessorConfig(from modelDirectory: URL) async throws -> (
+func loadProcessorConfig(from modelDirectory: URL) async throws -> (
     Data, BaseProcessorConfiguration
 ) {
     // Converted MiMo carries the authoritative settings in config.json.
@@ -1094,11 +1209,19 @@ struct VLMDefaultContextUserInputProcessor: UserInputProcessor {
         MuseGlimmerReasoningTemplateContext.applies(to: modelType)
     }
 
-    static func defaultContext(capabilities: JangCapabilities?) -> [String: any Sendable]? {
+    static func defaultContext(
+        capabilities: JangCapabilities?, chatConfig: JangChatConfig? = nil
+    ) -> [String: any Sendable]? {
         var context: [String: any Sendable] = [:]
 
         if capabilities?.supportsThinking == false {
             context["enable_thinking"] = false
+        } else if let enabled = chatConfig?.templateKwargsDefaults?.enableThinking {
+            // Only explicit bundle defaults, never a family/capability guess.
+            context["enable_thinking"] = enabled
+            if enabled, let effort = chatConfig?.reasoning?.defaultEffort {
+                context["reasoning_effort"] = effort
+            }
         }
 
         return context.isEmpty ? nil : context

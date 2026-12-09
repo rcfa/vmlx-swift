@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -11,6 +12,7 @@
 
 #include <Cmlx/mlx-allocator.h>
 #include <Cmlx/mlx-api.h>
+#include <Cmlx/mlx-backend-cpu-simd/saturating_cast.h>
 #include <Cmlx/mlx-dtype.h>
 #include <Cmlx/mlx-event.h>
 #include <Cmlx/mlx-small_vector.h>
@@ -20,7 +22,6 @@ namespace mlx::core {
 // Forward declaration
 class Primitive;
 
-using Deleter = std::function<void(allocator::Buffer)>;
 using ShapeElem = int32_t;
 using Shape = SmallVector<ShapeElem>;
 using Strides = SmallVector<int64_t>;
@@ -70,12 +71,8 @@ class MLX_API array {
       Dtype dtype,
       const std::function<void(void*)>& deleter);
 
-  /* Build an array from a buffer */
-  explicit array(
-      allocator::Buffer data,
-      Shape shape,
-      Dtype dtype,
-      Deleter deleter = allocator::free);
+  /* Build an array from data */
+  explicit array(allocator::Data data, Shape shape, Dtype dtype);
 
   /** Assignment to rvalue does not compile. */
   array& operator=(const array& other) && = delete;
@@ -239,22 +236,7 @@ class MLX_API array {
     return reinterpret_cast<std::uintptr_t>(array_desc_->primitive.get());
   }
 
-  struct Data {
-    allocator::Buffer buffer;
-    Deleter d;
-    Data(allocator::Buffer buffer, Deleter d = allocator::free)
-        : buffer(buffer), d(d) {}
-    // Not copyable
-    Data(const Data& d) = delete;
-    Data& operator=(const Data& d) = delete;
-    Data(Data&& o) : buffer(o.buffer), d(o.d) {
-      o.buffer = allocator::Buffer(nullptr);
-      o.d = [](allocator::Buffer) {};
-    }
-    ~Data() {
-      d(buffer);
-    }
-  };
+  using Data = allocator::Data;
 
   struct Flags {
     // True iff there are no gaps in the underlying data. Each item
@@ -303,7 +285,8 @@ class MLX_API array {
 
   /** True indicates the arrays buffer is safe to reuse */
   bool is_donatable() const {
-    return array_desc_.use_count() == 1 && (array_desc_->data.use_count() == 1);
+    return array_desc_.use_count() == 1 &&
+        (array_desc_->data.use_count() == 1) && array_desc_->data->is_owned();
   }
 
   /** The array's siblings. */
@@ -360,11 +343,8 @@ class MLX_API array {
     return array_desc_->data_size;
   }
 
-  allocator::Buffer& buffer() {
-    return array_desc_->data->buffer;
-  }
-  const allocator::Buffer& buffer() const {
-    return array_desc_->data->buffer;
+  allocator::Buffer buffer() const {
+    return array_desc_->data->buffer();
   }
 
   size_t buffer_size() const {
@@ -448,24 +428,23 @@ class MLX_API array {
   // Check if the array is a tracer array
   bool is_tracer() const;
 
-  void set_data(allocator::Buffer buffer, Deleter d = allocator::free);
-
-  void set_data(
-      allocator::Buffer buffer,
-      size_t data_size,
-      Strides strides,
-      Flags flags,
-      Deleter d) {
-    set_data(buffer, data_size, std::move(strides), flags, 0, std::move(d));
+  // Mark the array as part of a backward graph (true) or not.
+  void set_backward(bool is_backward) {
+    array_desc_->is_backward = is_backward;
+  }
+  // Check if the array was made while autodiff built a backward graph
+  bool is_backward() const {
+    return array_desc_->is_backward;
   }
 
+  void set_data(allocator::Data data);
+
   void set_data(
-      allocator::Buffer buffer,
+      allocator::Data data,
       size_t data_size,
       Strides strides,
       Flags flags,
-      int64_t offset = 0,
-      Deleter d = allocator::free);
+      int64_t offset = 0);
 
   void copy_shared_buffer(
       const array& other,
@@ -504,6 +483,9 @@ class MLX_API array {
     // Indicates an array is being used in a graph transform
     // and should not be detached from the graph
     bool is_tracer{false};
+
+    // Indicates an array was made while autodiff built a backward graph
+    bool is_backward{false};
 
     // This is a shared pointer so that *different* arrays
     // can share the underlying data buffer.
@@ -598,52 +580,63 @@ T array::item() {
     throw std::invalid_argument("item can only be called on arrays of size 1.");
   }
   eval();
-  return *data<T>();
+  // Use memcpy to read unaligned data.
+  T value;
+  std::memcpy(&value, data<void>(), sizeof(T));
+  return value;
 }
 
 template <typename T>
 T array::item() const {
-  if (size() != 1) {
-    throw std::invalid_argument("item can only be called on arrays of size 1.");
-  }
   if (status() == Status::unscheduled) {
     throw std::invalid_argument(
         "item() const can only be called on evaled arrays");
   }
-  const_cast<array*>(this)->eval();
-  return *data<T>();
+  return const_cast<array*>(this)->item<T>();
 }
 
 template <typename It>
 void array::init(It src) {
   set_data(allocator::malloc(size() * size_of(dtype())));
+  // A float or complex value converts to an integer type as in astype.
+  auto copy_to_int = [&](auto* dst) {
+    using T = std::remove_pointer_t<decltype(dst)>;
+    using V = typename std::iterator_traits<It>::value_type;
+    if constexpr (std::is_integral_v<V>) {
+      std::copy(src, src + size(), dst);
+    } else {
+      std::transform(src, src + size(), dst, [](const V& v) {
+        return simd::saturating_cast<T>(v);
+      });
+    }
+  };
   switch (dtype()) {
     case bool_:
       std::copy(src, src + size(), data<bool>());
       break;
     case uint8:
-      std::copy(src, src + size(), data<uint8_t>());
+      copy_to_int(data<uint8_t>());
       break;
     case uint16:
-      std::copy(src, src + size(), data<uint16_t>());
+      copy_to_int(data<uint16_t>());
       break;
     case uint32:
-      std::copy(src, src + size(), data<uint32_t>());
+      copy_to_int(data<uint32_t>());
       break;
     case uint64:
-      std::copy(src, src + size(), data<uint64_t>());
+      copy_to_int(data<uint64_t>());
       break;
     case int8:
-      std::copy(src, src + size(), data<int8_t>());
+      copy_to_int(data<int8_t>());
       break;
     case int16:
-      std::copy(src, src + size(), data<int16_t>());
+      copy_to_int(data<int16_t>());
       break;
     case int32:
-      std::copy(src, src + size(), data<int32_t>());
+      copy_to_int(data<int32_t>());
       break;
     case int64:
-      std::copy(src, src + size(), data<int64_t>());
+      copy_to_int(data<int64_t>());
       break;
     case float16:
       std::copy(src, src + size(), data<float16_t>());
@@ -661,6 +654,7 @@ void array::init(It src) {
       std::copy(src, src + size(), data<complex64_t>());
       break;
   }
+  allocator::move_to_device_memory(buffer());
 }
 
 /* Utilities for determining whether a template parameter is array. */

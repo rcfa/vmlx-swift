@@ -39,8 +39,10 @@ for x in \
     api.h \
     array.h \
     backend/cuda/cuda.h \
+    backend/gpu/device_info.h \
     backend/metal/metal.h \
     compile.h \
+    config.h \
     device.h \
     distributed/distributed.h \
     distributed/ops.h \
@@ -63,6 +65,7 @@ for x in \
     dtype.h \
     event.h \
     small_vector.h \
+    small_unordered_set.h \
     types/complex.h \
     types/half_types.h \
     types/bf16.h \
@@ -74,7 +77,7 @@ for x in \
     primitives.h \
     backend/metal/device.h \
     backend/metal/resident.h \
-    backend/common/metal_kernel.h \
+    backend/common/custom_kernel.h \
     backend/common/utils.h \
     backend/cpu/encoder.h \
     backend/gpu/eval.h

@@ -79,9 +79,13 @@ public enum DFlash2Loader {
         } catch {
             throw DFlash2LoadError.weightUpdateFailed(error)
         }
+        // Drop the raw safetensors dictionary BEFORE in-place 4-bit quantization so the
+        // BF16 weights (~754 MiB on Qwen4-35B-A3B DFlash2) are released as soon as each
+        // module replaces its weight tensor, avoiding a +754 MiB peak `phys_footprint` spike.
+        weights.removeAll(keepingCapacity: false)
 
         // The bf16 release runs quantized in the reference runtime: the
-        // oMLX recipe's "Draft quantization enabled" is `nn.quantize(draft,
+        // reference runtime recipe's "Draft quantization enabled" is `nn.quantize(draft,
         // group_size=64, bits=4)`, and the 60+ t/s contract was measured
         // with it (acceptance held ~88%). Quantize AFTER the weights land
         // so the bf16 tensors load into the still-bf16 modules first.
@@ -89,12 +93,24 @@ public enum DFlash2Loader {
         let alreadyQuantized = root["quantization"] != nil
         let quantOptOut =
             ProcessInfo.processInfo.environment["VMLX_DFLASH2_NO_DRAFT_QUANT"] == "1"
+        let selectiveQuant =
+            RuntimeEnvironment.value("VMLX_DFLASH2_SELECTIVE_QUANT") != "0"
         if !alreadyQuantized && !quantOptOut {
-            // Same predicate as Python's nn.quantize default: only modules
-            // whose weight's last dim divides the group size.
+            // Selective quantization keeps `candidate_selector` (codebooks + hidden_projection)
+            // and dynamic 2-tap `attention_conv`/`mlp_conv` in native BF16 (~109 MiB) while
+            // quantizing `layers.*.self_attn`, `layers.*.mlp`, and `fc` to 4-bit (~170 MiB vs
+            // ~610 MiB), preserving full selector bigram & conv fidelity (+19% acceptLen on code).
             quantize(
                 model: model, groupSize: 64, bits: 4,
-                filter: { _, module in
+                filter: { path, module in
+                    if selectiveQuant {
+                        if path.hasPrefix("candidate_selector.")
+                            || path.contains(".attention_conv.")
+                            || path.contains(".mlp_conv.")
+                        {
+                            return false
+                        }
+                    }
                     if let linear = module as? Linear {
                         return linear.weight.dim(-1) % 64 == 0
                     }
@@ -105,7 +121,15 @@ public enum DFlash2Loader {
                 })
         }
 
+        // Align any float16 quantized scales/biases on a bfloat16-trained drafter (e.g.
+        // pre-quantized bundles) to bfloat16 so `float16 + bfloat16 -> float32` never cascades
+        // across drafter layers (0 B net RAM delta).
+        model.alignQuantizedMetadataAndConvolutions()
+
         MLX.eval(model)
+        if !alreadyQuantized && !quantOptOut {
+            Memory.clearCache()
+        }
         return model
     }
 

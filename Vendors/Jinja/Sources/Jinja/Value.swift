@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 @_exported import OrderedCollections
 
 /// Represents values in Jinja template expressions and variables.
@@ -22,6 +23,8 @@ public enum Value: Sendable {
     case array([Value])
     /// Object containing key-value pairs with preserved insertion order.
     case object(OrderedDictionary<String, Value>)
+    /// Namespace attributes are data and never inherit dictionary methods.
+    case namespace(OrderedDictionary<String, Value>)
     /// Function value that can be called with arguments.
     case function(@Sendable ([Value], [String: Value], Environment) throws -> Value)
     /// Macro value that can be invoked with arguments.
@@ -35,13 +38,50 @@ public enum Value: Sendable {
     /// - Parameter value: The Swift value to convert
     /// - Throws: `JinjaError.runtime` if the value type cannot be converted
     public init(any value: Any?) throws {
+        // Fast-path common non-numeric types before the Obj-C `NSNumber` bridge.
         switch value {
-        case let value as Value:
-            self = value
         case nil:
             self = .null
+            return
         case let str as String:
             self = .string(str)
+            return
+        case let value as Value:
+            self = value
+            return
+        case let array as [Any?]:
+            var values: [Value] = []
+            values.reserveCapacity(array.count)
+            for element in array {
+                values.append(try Value(any: element))
+            }
+            self = .array(values)
+            return
+        case let dict as [String: Any?]:
+            var orderedDict = OrderedDictionary<String, Value>(minimumCapacity: dict.count)
+            for (key, val) in dict.sorted(by: { $0.key < $1.key }) {
+                orderedDict[key] = try Value(any: val)
+            }
+            self = .object(orderedDict)
+            return
+        default:
+            break
+        }
+        // INVARIANT: Foundation JSON booleans are NSNumber instances that also
+        // bridge to Int. Inspect their real type before numeric casts so tool
+        // schemas never change false/true into 0/1. Preserve boxed doubles too.
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                self = .boolean(number.boolValue)
+                return
+            }
+            let typeByte = number.objCType.pointee
+            if typeByte == 102 /* 'f' */ || typeByte == 100 /* 'd' */ {
+                self = .double(number.doubleValue)
+                return
+            }
+        }
+        switch value {
         case let int as Int:
             self = .int(int)
         case let double as Double:
@@ -52,15 +92,6 @@ public enum Value: Sendable {
             self = .boolean(bool)
         case is NSNull:
             self = .null
-        case let array as [Any?]:
-            let values = try array.map { try Value(any: $0) }
-            self = .array(values)
-        case let dict as [String: Any?]:
-            var orderedDict = OrderedDictionary<String, Value>()
-            for (key, value) in dict.sorted(by: { $0.key < $1.key }) {
-                orderedDict[key] = try Value(any: value)
-            }
-            self = .object(orderedDict)
         case let macro as Macro:
             self = .macro(macro)
         default:
@@ -148,6 +179,7 @@ public enum Value: Sendable {
         case .string(let s): !s.isEmpty
         case .array(let a): !a.isEmpty
         case .object(let o): !o.isEmpty
+        case .namespace: true
         case .function: true
         case .macro: true
         }
@@ -450,6 +482,8 @@ extension Value: CustomStringConvertible {
                 }
             }
             return "[\(elements.joined(separator: ", "))]"
+        case .namespace(let o):
+            return "<Namespace \(o)>"
         case .object(let o):
             return "{\(o.map { "\($0.key): \($0.value.description)" }.joined(separator: ", "))}"
         case .function: return "[Function]"
@@ -472,6 +506,7 @@ extension Value: Equatable {
         case (.undefined, .undefined): return true
         case let (.array(lhs), .array(rhs)): return lhs == rhs
         case let (.object(lhs), .object(rhs)): return lhs == rhs
+        case (.namespace(let lhs), .namespace(let rhs)): return lhs == rhs
         case (.function, .function): return false
         case let (.macro(lhs), .macro(rhs)): return lhs == rhs
         default: return false
@@ -493,6 +528,7 @@ extension Value: Hashable {
         case .undefined: hasher.combine(0)
         case let .array(value): hasher.combine(value)
         case let .object(value): hasher.combine(value)
+        case .namespace(let value): hasher.combine(value)
         case .function: hasher.combine(0)
         case .macro(let m): hasher.combine(m)
         }
@@ -517,6 +553,8 @@ extension Value: Encodable {
 
     public func encode(to encoder: Encoder) throws {
         switch self {
+        case .namespace:
+            throw JinjaError.runtime("Namespace objects cannot be JSON encoded")
         case let .object(value):
             var keyedContainer = encoder.container(keyedBy: DynamicCodingKey.self)
             for key in value.keys.sorted() {
@@ -660,3 +698,87 @@ extension Value: ExpressibleByDictionaryLiteral {
         self = .object(dict)
     }
 }
+
+// MARK: - Tool Schema Property Order
+
+extension Value {
+    /// Reserved top-level ToolSpec sidecar carrying declared `properties` key order.
+    /// Stripped before template rendering so it never appears in a rendered prompt.
+    public static let toolPropertyOrderKey = "_vmlx_tool_property_order"
+
+    /// Convert a host ToolSpec dictionary to a Jinja `Value`, honoring an optional
+    /// `_vmlx_tool_property_order` sidecar on every `properties` object under
+    /// `function.parameters` / `function.input_schema` (or top-level `parameters` /
+    /// `input_schema` for bare function specs).
+    ///
+    /// Declared keys come first in their listed order; remaining keys stay sorted
+    /// alphabetically. Missing, empty, duplicate-containing, or stale lists leave
+    /// the canonical sorted order untouched, and the sidecar key is always stripped.
+    public static func chatTemplateToolValue(_ tool: [String: any Sendable]) throws -> Value {
+        let order = tool[toolPropertyOrderKey] as? [String]
+        var visibleTool = tool
+        visibleTool.removeValue(forKey: toolPropertyOrderKey)
+        let value = try Value(any: visibleTool)
+
+        guard let order, !order.isEmpty, Set(order).count == order.count,
+            case .object(var object) = value
+        else { return value }
+
+        let rank = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($1, $0) })
+
+        func reorderSchema(_ node: Value) -> Value {
+            guard case .object(var schema) = node else { return node }
+            for key in Array(schema.keys) {
+                guard let child = schema[key] else { continue }
+                switch key {
+                case "properties":
+                    guard case .object(let props) = child else { continue }
+                    let orderedKeys = props.keys.sorted { a, b in
+                        switch (rank[a], rank[b]) {
+                        case let (ra?, rb?): return ra < rb
+                        case (.some, nil): return true
+                        case (nil, .some): return false
+                        case (nil, nil): return a < b
+                        }
+                    }
+                    var reorderedProps = OrderedDictionary<String, Value>()
+                    for name in orderedKeys {
+                        if let sub = props[name] {
+                            reorderedProps[name] = reorderSchema(sub)
+                        }
+                    }
+                    schema[key] = .object(reorderedProps)
+                case "items", "additionalProperties", "not":
+                    if case .object = child {
+                        schema[key] = reorderSchema(child)
+                    }
+                case "anyOf", "oneOf", "allOf":
+                    if case .array(let branches) = child {
+                        schema[key] = .array(branches.map { reorderSchema($0) })
+                    }
+                default:
+                    break
+                }
+            }
+            return .object(schema)
+        }
+
+        let schemaKeys = ["parameters", "input_schema"]
+        if case .object(var function) = object["function"] {
+            for schemaKey in schemaKeys {
+                if let schema = function[schemaKey] {
+                    function[schemaKey] = reorderSchema(schema)
+                }
+            }
+            object["function"] = .object(function)
+        } else {
+            for schemaKey in schemaKeys {
+                if let schema = object[schemaKey] {
+                    object[schemaKey] = reorderSchema(schema)
+                }
+            }
+        }
+        return .object(object)
+    }
+}
+

@@ -2,7 +2,9 @@
 
 // port of https://github.com/Blaizzy/mlx-vlm/tree/main/mlx_vlm/models/qwen3_vl
 
-import CoreImage
+#if canImport(CoreImage)
+    import CoreImage
+#endif
 import Foundation
 import MLX
 import MLXLMCommon
@@ -14,14 +16,17 @@ private enum Qwen3VLError: Error {
 
 // MARK: - Processor
 
+#if canImport(CoreImage) && canImport(AVFoundation)
 public struct Qwen3VLProcessor: UserInputProcessor {
 
     private let config: Qwen3VLProcessorConfiguration
     private let tokenizer: any Tokenizer
+    private let decisionMediaProcessing: Bool
 
-    public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer) {
+    public init(_ config: Qwen3VLProcessorConfiguration, tokenizer: any Tokenizer, decisionMediaProcessing: Bool = false) {
         self.config = config
         self.tokenizer = tokenizer
+        self.decisionMediaProcessing = decisionMediaProcessing
     }
 
     /// Frames are rendered without colour management (`asMLXArrayUnmanaged`), so the stored,
@@ -31,6 +36,17 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         image
             .resampled(to: resizedSize, method: .bicubic)
             .normalized(mean: config.imageMeanTuple, std: config.imageStdTuple)
+    }
+
+    private func decisionPixels(image: CIImage, resizedSize: CGSize) throws -> MLXArray {
+        let rgb = try MiniCPMV47ImageProcessing.rgb8(from: image)
+        let width = Int(resizedSize.width), height = Int(resizedSize.height)
+        let resized = MiniCPMV47ImageProcessing.resizeBicubicPIL(rgb, toWidth: width, height: height)
+        let mean = config.imageMean.map(Float.init), std = config.imageStd.map(Float.init)
+        var values = [Float](repeating: 0, count: resized.data.count)
+        for i in values.indices { values[i] = (Float(resized.data[i]) * (1 / 255) - mean[i % 3]) / std[i % 3] }
+        // Qwen patchification consumes NCHW, including the singleton frame axis.
+        return MLXArray(values, [1, height, width, 3]).transposed(0, 3, 1, 2)
     }
 
     static func videoTargetSize(
@@ -49,13 +65,18 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             throw VLMError.imageProcessingFailure(
                 "Invalid video resize factors temporal=\(temporalFactor) spatial=\(factor)")
         }
-        if height < factor {
+        // As in the reference, a frame with a side smaller than `factor` is scaled up until both
+        // sides reach it (truncated, like Python's `int()`), and is not rejected.
+        guard height > 0, width > 0 else {
             throw VLMError.imageProcessingFailure(
-                "Height: \(height) must be larger than factor: \(factor)")
+                "Invalid video frame dimensions \(width) × \(height); both must be positive.")
         }
-        if width < factor {
-            throw VLMError.imageProcessingFailure(
-                "Width: \(width) must be larger than factor: \(factor)")
+        var height = height
+        var width = width
+        if height < factor || width < factor {
+            let scale = max(Double(factor) / Double(height), Double(factor) / Double(width))
+            height = Int(Double(height) * scale)
+            width = Int(Double(width) * scale)
         }
         if max(height, width) / min(height, width) > 200 {
             throw VLMError.imageProcessingFailure(
@@ -113,17 +134,15 @@ public struct Qwen3VLProcessor: UserInputProcessor {
 
         let targetSize = CGSize(width: resizedWidth, height: resizedHeight)
 
-        let resampled = processed.map { MediaProcessing.resampleBicubic($0, to: targetSize) }
-
-        let normalized =
-            resampled
-            .map {
-                MediaProcessing.normalize(
-                    $0,
-                    mean: config.imageMeanTuple,
-                    std: config.imageStdTuple)
-            }
-            .map { MediaProcessing.asMLXArrayUnmanaged($0) }
+        let normalized: [MLXArray]
+        if decisionMediaProcessing {
+            normalized = try processed.map { try decisionPixels(image: $0, resizedSize: targetSize) }
+        } else {
+            let resampled = processed.map { MediaProcessing.resampleBicubic($0, to: targetSize) }
+            normalized = resampled.map {
+                MediaProcessing.normalize($0, mean: config.imageMeanTuple, std: config.imageStdTuple)
+            }.map { MediaProcessing.asMLXArrayUnmanaged($0) }
+        }
 
         return try QwenVL.patchify(
             images: normalized,
@@ -133,12 +152,21 @@ public struct Qwen3VLProcessor: UserInputProcessor {
     }
 
     public func prepare(input: UserInput) async throws -> LMInput {
+        try await prepare(input: input, assistantSuffix: "")
+    }
+
+    /// D3 Box marker suffix, appended to the vendor's rendered assistant rail before tokenization.
+    func prepare(input: UserInput, assistantSuffix: String) async throws -> LMInput {
         let messages = Qwen3VLMessageGenerator().generate(from: input)
         var promptTokens = try tokenizer.applyChatTemplate(
             messages: messages,
             tools: input.tools,
             additionalContext: input.additionalContext
         )
+        if !assistantSuffix.isEmpty {
+            let rendered = tokenizer.decode(tokenIds: promptTokens, skipSpecialTokens: false)
+            promptTokens = tokenizer.encode(text: rendered + assistantSuffix, addSpecialTokens: false)
+        }
         var cacheBoundaries = canonicalChatCacheBoundaries(
             tokenizer: tokenizer, messages: messages, tools: input.tools,
             additionalContext: input.additionalContext, promptTokens: promptTokens,
@@ -165,7 +193,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     MLX.eval(result.0)
                     var hash: UInt64 = 0xcbf2_9ce4_8422_2325
                     for byte in result.0.asData(access: .copy).data { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
-                    FileHandle.standardError.write(Data(
+                    RuntimeDiagnostics.write(Data(
                         ("[vmlx][media/image] index=\(index) extent=\(source.extent) "
                             + "colorSpace=\(source.colorSpace?.name.map { $0 as String } ?? "nil") "
                             + "properties=\(source.properties.count) grid=\(result.1.t)x\(result.1.h)x\(result.1.w) "
@@ -191,9 +219,17 @@ public struct Qwen3VLProcessor: UserInputProcessor {
         var processedVideo: LMInput.ProcessedVideo?
         if !input.videos.isEmpty {
             var accumulatedFrames: [[MLXArray]] = []
+            var videoTimes: [[Double]] = []
 
             for video in input.videos {
-                let sequence = try await MediaProcessing.asProcessedVideoFrames(
+                let sequence: ProcessedVideoFrames
+                if decisionMediaProcessing, case .frames(let frames) = video {
+                    let processed = frames.map { frame in
+                        VideoFrame(frame: MediaProcessing.apply(frame.frame, processing: input.processing), timeStamp: frame.timeStamp)
+                    }
+                    sequence = ProcessedVideoFrames(frames: processed, totalDuration: frames.last?.timeStamp ?? .zero)
+                } else {
+                sequence = try await MediaProcessing.asProcessedVideoFrames(
                     video,
                     targetFPS: { _ in config.videoFPS },
                     minFrames: config.videoMinFrames,
@@ -201,6 +237,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                 ) { frame in
                     let processed = MediaProcessing.apply(frame.frame, processing: input.processing)
                     return VideoFrame(frame: processed, timeStamp: frame.timeStamp)
+                }
                 }
                 guard let firstFrame = sequence.frames.first else {
                     throw VLMError.imageProcessingFailure("No video frames were decoded")
@@ -213,12 +250,15 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     temporalFactor: config.temporalPatchSize,
                     factor: config.patchSize * config.mergeSize,
                     minPixels: config.videoMinPixels,
-                    maxPixels: config.videoMaxPixels)
+                    maxPixels: decisionMediaProcessing
+                        ? min(config.videoMaxPixels, 200_704 * sequence.frames.count)
+                        : config.videoMaxPixels)
                 let resizedSize = CGSize(width: width, height: height)
+                videoTimes.append(sequence.frames.map { $0.timeStamp.seconds })
                 accumulatedFrames.append(
-                    sequence.frames.map {
-                        MediaProcessing.asMLXArrayUnmanaged(
-                            preprocess(image: $0.frame, resizedSize: resizedSize))
+                    try sequence.frames.map {
+                        if decisionMediaProcessing { return try decisionPixels(image: $0.frame, resizedSize: resizedSize) }
+                        return MediaProcessing.asMLXArrayUnmanaged(preprocess(image: $0.frame, resizedSize: resizedSize))
                     })
             }
 
@@ -234,6 +274,32 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             processedVideo = .init(pixels: concatenated, frames: videoFrames.map { $0.1 })
 
             if let frames = processedVideo?.frames {
+                if decisionMediaProcessing {
+                    guard let pad = tokenizer.convertTokenToId("<|video_pad|>") else {
+                        throw VLMError.processing("Missing video padding token")
+                    }
+                    var cursor = 0
+                    for (videoIndex, grid) in frames.enumerated() {
+                        guard let at = promptTokens[cursor...].firstIndex(of: pad) else {
+                            throw VLMError.processing("Missing video placeholder")
+                        }
+                        var expanded: [Int] = []
+                        let times = videoTimes[videoIndex]
+                        for group in 0..<grid.t {
+                            let lo = min(group * config.temporalPatchSize, times.count - 1)
+                            let hi = min(lo + config.temporalPatchSize, times.count)
+                            let seconds = times[lo..<hi].reduce(0, +) / Double(hi - lo)
+                            let timestamp = String(format: "<%.1f seconds><|vision_start|>", locale: Locale(identifier: "en_US_POSIX"), seconds)
+                            expanded += tokenizer.encode(text: timestamp, addSpecialTokens: false)
+                            expanded += Array(repeating: pad, count: grid.h * grid.w / (config.mergeSize * config.mergeSize))
+                            expanded += tokenizer.encode(text: "<|vision_end|>", addSpecialTokens: false)
+                        }
+                        promptTokens.replaceSubrange(at...at, with: expanded)
+                        cursor = at + expanded.count
+                    }
+                    // Decision requests do not publish chat-cache boundaries.
+                    cacheBoundaries = CanonicalChatCacheBoundaries(all: [], stable: [])
+                } else {
                 let expanded = try QwenVL.expandPaddingTokens(
                     in: promptTokens,
                     frames: frames,
@@ -242,6 +308,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
                     tokenizer: tokenizer, boundaries: cacheBoundaries)
                 promptTokens = expanded.tokens
                 cacheBoundaries = expanded.boundaries
+                }
             }
         }
 
@@ -260,6 +327,7 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             toolSchemas: input.tools)
     }
 }
+#endif
 
 public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
 
@@ -363,6 +431,41 @@ public struct Qwen3VLProcessorConfiguration: Codable, Sendable {
     }
 }
 
+extension Qwen3VLProcessorConfiguration {
+    /// transformers v5 writes `processor_config.json` with the image settings
+    /// nested under `image_processor` and the video settings under
+    /// `video_processor`. unsloth's Qwen3.6 MLX conversions ship only that
+    /// file, so the flat decode failed on `image_mean`, the VLM load fell back
+    /// to the text-only factory, and the vision tower was dropped.
+    private enum NestedProcessorKeys: String, CodingKey {
+        case imageProcessor = "image_processor"
+        case videoProcessor = "video_processor"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: CodingKeys.self)
+        let nested = try decoder.container(keyedBy: NestedProcessorKeys.self)
+        let image: KeyedDecodingContainer<CodingKeys>
+        if !root.contains(.imageMean), nested.contains(.imageProcessor) {
+            image = try nested.nestedContainer(keyedBy: CodingKeys.self, forKey: .imageProcessor)
+        } else {
+            image = root
+        }
+        imageMean = try image.decode([CGFloat].self, forKey: .imageMean)
+        imageStd = try image.decode([CGFloat].self, forKey: .imageStd)
+        _size = try image.decodeIfPresent(Size.self, forKey: ._size)
+        _minPixels = try image.decodeIfPresent(Int.self, forKey: ._minPixels)
+        _maxPixels = try image.decodeIfPresent(Int.self, forKey: ._maxPixels)
+        mergeSize = try image.decode(Int.self, forKey: .mergeSize)
+        patchSize = try image.decode(Int.self, forKey: .patchSize)
+        temporalPatchSize = try image.decode(Int.self, forKey: .temporalPatchSize)
+        imageProcessorType = try image.decode(String.self, forKey: .imageProcessorType)
+        _videoConfiguration =
+            try root.decodeIfPresent(VideoConfiguration.self, forKey: ._videoConfiguration)
+            ?? nested.decodeIfPresent(VideoConfiguration.self, forKey: .videoProcessor)
+    }
+}
+
 // MARK: - Model Configuration
 
 public struct Qwen3VLConfiguration: Codable, Sendable {
@@ -430,6 +533,8 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
         public var hiddenAct: String { _hiddenAct ?? "gelu" }
         private let _deepstackVisualIndexes: [Int]?
         public var deepstackVisualIndexes: [Int] { _deepstackVisualIndexes ?? [] }
+        private let _disableMergerProj: Bool?
+        public var disableMergerProj: Bool { _disableMergerProj ?? false }
 
         enum CodingKeys: String, CodingKey {
             case modelType = "model_type"
@@ -445,6 +550,7 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
             case _inChannels = "in_channels"
             case _hiddenAct = "hidden_act"
             case _deepstackVisualIndexes = "deepstack_visual_indexes"
+            case _disableMergerProj = "disable_merger_proj"
         }
     }
 
@@ -535,6 +641,7 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
 enum Qwen3VLVision {
 
     static func rotateHalf(_ x: MLXArray) -> MLXArray {
+        guard x.isValid, x.ndim >= 1, x.dim(-1) >= 2 else { return x }
         let half = x.dim(-1) / 2
         let first = x[.ellipsis, 0 ..< half]
         let second = x[.ellipsis, half...]
@@ -626,22 +733,26 @@ enum Qwen3VLVision {
     final class PatchMerger: Module, UnaryLayer {
         let hiddenSize: Int
         let usePostShuffleNorm: Bool
+        let disableMergerProj: Bool
 
         @ModuleInfo(key: "norm") var norm: LayerNorm
-        @ModuleInfo(key: "linear_fc1") var linear1: Linear
-        @ModuleInfo(key: "linear_fc2") var linear2: Linear
-        @ModuleInfo(key: "act") var activation: GELU
+        @ModuleInfo(key: "linear_fc1") var linear1: Linear?
+        @ModuleInfo(key: "linear_fc2") var linear2: Linear?
+        @ModuleInfo(key: "act") var activation: GELU?
 
         init(config: Qwen3VLConfiguration.VisionConfiguration, usePostShuffleNorm: Bool) {
             self.hiddenSize =
                 config.hiddenSize * (config.spatialMergeSize * config.spatialMergeSize)
             self.usePostShuffleNorm = usePostShuffleNorm
+            self.disableMergerProj = config.disableMergerProj
 
             let normDim = usePostShuffleNorm ? hiddenSize : config.hiddenSize
             _norm.wrappedValue = LayerNorm(dimensions: normDim, eps: 1e-6)
-            _linear1.wrappedValue = Linear(hiddenSize, hiddenSize)
-            _linear2.wrappedValue = Linear(hiddenSize, config.outHiddenSize)
-            _activation.wrappedValue = GELU()
+            if !config.disableMergerProj {
+                _linear1.wrappedValue = Linear(hiddenSize, hiddenSize)
+                _linear2.wrappedValue = Linear(hiddenSize, config.outHiddenSize)
+                _activation.wrappedValue = GELU()
+            }
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -651,9 +762,11 @@ enum Qwen3VLVision {
             }
             states = norm(states)
             states = states.reshaped(-1, hiddenSize)
-            states = linear1(states)
-            states = activation(states)
-            states = linear2(states)
+            if !disableMergerProj, let linear1, let activation, let linear2 {
+                states = linear1(states)
+                states = activation(states)
+                states = linear2(states)
+            }
             return states
         }
     }
@@ -730,10 +843,10 @@ enum Qwen3VLVision {
         @ModuleInfo(key: "linear_fc2") var linear2: Linear
         @ModuleInfo(key: "act") var activation: GELU
 
-        init(dim: Int, hiddenDim: Int) {
+        init(dim: Int, hiddenDim: Int, activation: GELU.Approximation = .fast) {
             _linear1.wrappedValue = Linear(dim, hiddenDim, bias: true)
             _linear2.wrappedValue = Linear(hiddenDim, dim, bias: true)
-            _activation.wrappedValue = GELU(approximation: .fast)
+            _activation.wrappedValue = GELU(approximation: activation)
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -747,11 +860,11 @@ enum Qwen3VLVision {
         @ModuleInfo(key: "attn") var attention: Attention
         @ModuleInfo(key: "mlp") var mlp: MLP
 
-        init(_ config: Qwen3VLConfiguration.VisionConfiguration) {
+        init(_ config: Qwen3VLConfiguration.VisionConfiguration, mlpActivation: GELU.Approximation = .fast) {
             _norm1.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: 1e-6)
             _norm2.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: 1e-6)
             _attention.wrappedValue = Attention(dim: config.hiddenSize, numHeads: config.numHeads)
-            _mlp.wrappedValue = MLP(dim: config.hiddenSize, hiddenDim: config.intermediateSize)
+            _mlp.wrappedValue = MLP(dim: config.hiddenSize, hiddenDim: config.intermediateSize, activation: mlpActivation)
         }
 
         func callAsFunction(
@@ -781,7 +894,7 @@ enum Qwen3VLVision {
         @ModuleInfo(key: "deepstack_merger_list") var deepstackMergers: [PatchMerger]
         let deepstackVisualIndexes: [Int]
 
-        init(_ config: Qwen3VLConfiguration.VisionConfiguration) {
+        init(_ config: Qwen3VLConfiguration.VisionConfiguration, mlpActivation: GELU.Approximation = .fast) {
             self.config = config
             self.spatialMergeSize = config.spatialMergeSize
             self.numGridPerSide = Int(sqrt(Double(config.numPositionEmbeddings)))
@@ -800,7 +913,7 @@ enum Qwen3VLVision {
                 embeddingCount: config.numPositionEmbeddings,
                 dimensions: config.hiddenSize)
 
-            _blocks.wrappedValue = (0 ..< config.depth).map { _ in VisionBlock(config) }
+            _blocks.wrappedValue = (0 ..< config.depth).map { _ in VisionBlock(config, mlpActivation: mlpActivation) }
             _merger.wrappedValue = PatchMerger(config: config, usePostShuffleNorm: false)
 
             _deepstackMergers.wrappedValue = config.deepstackVisualIndexes.map { _ in
@@ -1239,7 +1352,10 @@ enum Qwen3VLLanguage {
                 q: queries, k: keys, cos: cosValues, sin: sinValues)
 
             let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
-            if let mask {
+            if let batchCache = cache as? BatchKVCache {
+                // Batch masks size the key axis from each slot's pre-update offset.
+                attentionMask = batchCache.makeMask(n: length, windowSize: nil, returnArray: true)
+            } else if let mask {
                 let slicedMask = mask[.ellipsis, 0 ..< kvSequenceLength]
                 attentionMask = .array(slicedMask)
             } else {
@@ -1404,7 +1520,21 @@ enum Qwen3VLLanguage {
         let textConfig: Qwen3VLConfiguration.TextConfiguration
         var kvHeads: [Int]
 
-        private var ropeDeltas: MLXArray? = nil
+        private final class CachePosition {
+            weak var cache: BaseKVCache?
+            let delta: MLXArray
+
+            init(cache: BaseKVCache, delta: MLXArray) {
+                self.cache = cache
+                self.delta = delta
+            }
+        }
+
+        // Multiple requests can decode on the same model. A delta belongs to
+        // the request's cache, and a dead cache must not retain its delta.
+        private var cachePositions: [ObjectIdentifier: CachePosition] = [:]
+        private var startsRequest = false
+        private var restoredPrefixPlan: (positions: MLXArray, delta: MLXArray)?
 
         init(_ config: Qwen3VLConfiguration) {
             self.config = config
@@ -1422,6 +1552,51 @@ enum Qwen3VLLanguage {
             }
         }
 
+        func resetPositionState() {
+            startsRequest = true
+            restoredPrefixPlan = nil
+        }
+
+        private func positionDelta(for cache: KVCache) -> MLXArray? {
+            guard let cache = cache as? BaseKVCache,
+                let position = cachePositions[ObjectIdentifier(cache)], position.cache === cache
+            else { return nil }
+            return position.delta
+        }
+
+        private func setPositionDelta(_ delta: MLXArray?, for cache: KVCache?) {
+            guard let cache = cache as? BaseKVCache else { return }
+            cachePositions = cachePositions.filter { $0.value.cache != nil }
+            cachePositions[ObjectIdentifier(cache)] = delta.map {
+                CachePosition(cache: cache, delta: $0)
+            }
+        }
+
+        private func decodePositions(offsets: MLXArray, length: Int) -> MLXArray {
+            let batch = offsets.size
+            let range = MLXArray(0 ..< length).asType(.int32)
+            let positions = offsets.reshaped(batch, 1) + range[.newAxis, 0...]
+            return broadcast(positions[.newAxis, 0..., 0...], to: [3, batch, length])
+        }
+
+        /// A media request whose prefix was restored from the cache: plan the FULL prompt's
+        /// positions so the suffix gets exactly what a cold prefill gives it (text after a restored
+        /// image continues from the compressed media positions, not offset + index) and decode
+        /// continues from the full prompt's delta.
+        func armRestoredPrefixPositions(inputIds: MLXArray, imageGridTHW: [THW]?, videoGridTHW: [THW]?) {
+            let ids = inputIds.ndim == 1 ? inputIds.expandedDimensions(axis: 0) : inputIds
+            let (computed, deltas) = Qwen3VLLanguage.getRopeIndex(
+                inputIds: ids,
+                imageGridTHW: imageGridTHW,
+                videoGridTHW: videoGridTHW,
+                spatialMergeSize: config.visionConfiguration.spatialMergeSize,
+                imageTokenId: config.imageTokenIndex,
+                videoTokenId: config.videoTokenIndex,
+                visionStartTokenId: config.visionStartTokenId,
+                attentionMask: nil)
+            restoredPrefixPlan = (computed, deltas)
+        }
+
         func callAsFunction(
             _ inputIds: MLXArray?,
             cache: [KVCache]?,
@@ -1434,14 +1609,49 @@ enum Qwen3VLLanguage {
             imageGridTHW: [THW]?,
             videoGridTHW: [THW]?
         ) -> LMOutput {
-            if pixelValues != nil {
-                ropeDeltas = nil
+            var positionIds = providedPositionIds
+            let firstCache = cache?.first
+            let inputs = inputIds ?? inputEmbeddings!
+
+            if startsRequest {
+                setPositionDelta(nil, for: firstCache)
+                startsRequest = false
+            }
+            if positionIds == nil, let plan = restoredPrefixPlan {
+                restoredPrefixPlan = nil
+                let start = firstCache?.offset ?? 0
+                let end = start + inputs.dim(1)
+                if end <= plan.positions.dim(2) {
+                    positionIds = plan.positions[0..., 0..., start ..< end]
+                    if end < plan.positions.dim(2) {
+                        restoredPrefixPlan = plan
+                    } else {
+                        setPositionDelta(plan.delta, for: firstCache)
+                    }
+                }
+            }
+            if pixelValues != nil && positionIds == nil {
+                setPositionDelta(nil, for: firstCache)
             }
 
-            var positionIds = providedPositionIds
-
             if positionIds == nil && (mask == nil || mask?.ndim == 2) {
-                if (cache?.first?.offset ?? 0) == 0 || ropeDeltas == nil || cache == nil {
+                if let batchCache = firstCache as? BatchKVCache {
+                    let deltas = batchCache.slotCaches.map { positionDelta(for: $0) }
+                    if deltas.contains(where: { $0 != nil }) {
+                        let offsets = batchCache.offsetArray + concatenated(
+                            deltas.map { $0 ?? MLXArray([Int32(0)]) })
+                        positionIds = decodePositions(offsets: offsets, length: inputs.dim(1))
+                    }
+                } else if let firstCache, firstCache.offset > 0,
+                    let delta = positionDelta(for: firstCache), delta.size == inputs.dim(0)
+                {
+                    let offset = MLXArray(Int32(cache?.last?.offset ?? firstCache.offset))
+                    positionIds = decodePositions(offsets: offset + delta, length: inputs.dim(1))
+                } else {
+                    // The cache may already hold a restored prefix. Its tokens are text (a media
+                    // prefix arms the full-prompt plan above), whose positions equal their
+                    // indices, so the suffix continues from the cache offset.
+                    let offset = firstCache?.offset ?? 0
                     if let inputIds {
                         let (computed, deltas) = Qwen3VLLanguage.getRopeIndex(
                             inputIds: inputIds,
@@ -1453,50 +1663,19 @@ enum Qwen3VLLanguage {
                             visionStartTokenId: config.visionStartTokenId,
                             attentionMask: mask)
 
-                        positionIds = computed
-                        ropeDeltas = deltas
-                    } else if let cache, ropeDeltas == nil {
+                        positionIds = offset == 0 ? computed : computed + MLXArray(Int32(offset))
+                        setPositionDelta(deltas, for: firstCache)
+                    } else if firstCache != nil {
                         let batch = inputEmbeddings!.dim(0)
                         let seqLength = inputEmbeddings!.dim(1)
-                        let currentOffset = cache.first?.offset ?? 0
 
                         var base = MLXArray(0 ..< seqLength).asType(.int32)
                         base = tiled(base[.newAxis, 0...], repetitions: [batch, 1])
-                        let offsetValue = MLXArray(currentOffset).asType(.int32)
-                        base = base + offsetValue
+                        base = base + MLXArray(Int32(offset))
 
                         positionIds = base[.newAxis, 0..., 0...]
-                        positionIds = tiled(positionIds!, repetitions: [3, batch, seqLength])
+                        positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
                     }
-                } else if let cache, let ropeDeltas {
-                    let batch = (inputIds ?? inputEmbeddings!).dim(0)
-                    let seqLength = (inputIds ?? inputEmbeddings!).dim(1)
-
-                    let lastCacheOffset = cache.last?.offset ?? 0
-
-                    var delta = MLXArray(lastCacheOffset).asType(.int32) + ropeDeltas.asType(.int32)
-
-                    var base = MLXArray(0 ..< seqLength).asType(.int32)
-                    base = base[.newAxis, 0...]
-                    base = broadcast(base, to: [batch, seqLength])
-
-                    if delta.dim(0) == 1 && batch > 1 {
-                        delta = repeated(delta, count: batch, axis: 0)
-                    }
-
-                    if delta.dim(0) == batch {
-                        // Reshape to [batch, 1] so the add broadcasts per
-                        // sequence; a bare [batch] vector against
-                        // [batch, seqLength] aligns on the trailing axis and
-                        // yields [batch, batch] garbage on decode steps.
-                        base = base + delta.reshaped(batch, 1)
-                        positionIds = base[.newAxis, 0..., 0...]
-                        positionIds = broadcast(positionIds!, to: [3, batch, seqLength])
-                    }
-                    // Otherwise ropeDeltas is stale for this batch composition
-                    // (a sequence joined or left since prefill) — leave
-                    // positionIds nil so attention rebuilds them from the
-                    // per-sequence cache offsets instead of trapping.
                 }
             }
 
@@ -2033,6 +2212,37 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 
 extension Array where Element == THW {
     fileprivate var nilIfEmpty: [THW]? { isEmpty ? nil : self }
+}
+
+extension Qwen3VL: RestoredPrefixPositionModel {
+    /// Every prefill starts from this request's own positions: the previous request's decode delta
+    /// is dropped (a text-only prompt after an image would otherwise decode shifted by the image's
+    /// compression), and a restored prefix of a media request arms the full prompt's M-RoPE plan.
+    /// A restored text prefix needs no plan: its positions are its indices, so the suffix continues
+    /// from the cache offset.
+    public func prepareRestoredPrefixPositions(fullInput: LMInput, restoredTokenCount: Int) {
+        languageModel.resetPositionState()
+        guard restoredTokenCount > 0, fullInput.image != nil || fullInput.video != nil else { return }
+        languageModel.armRestoredPrefixPositions(
+            inputIds: fullInput.text.tokens,
+            imageGridTHW: fullInput.image?.frames,
+            videoGridTHW: fullInput.video?.frames)
+    }
+}
+
+extension Qwen3VL: PrefixCacheInvariantModel {
+    /// M-RoPE gives every token before the first media placeholder the text position equal to its
+    /// index (the media only shifts what follows), attention is causal, and media embeddings are
+    /// spliced only at placeholders, so the KV before the first placeholder is the text-only
+    /// prompt's. The suffix carrying the media is positioned from the full prompt
+    /// (`RestoredPrefixPositionModel` above); `Qwen3VLRestoredPrefixPositionTests` pins an image
+    /// after a restored text prefix against a cold prefill. Without it every Computer Use step
+    /// (one fresh screenshot per prompt) re-prefilled its whole history.
+    public var statesBeforeFirstMediaTokenAreMediaIndependent: Bool { true }
+
+    /// Plain causal attention: a restored exact-prefix row is the KV of exactly those tokens,
+    /// whatever the request appends next.
+    public var exactPrefixRestoreIsSuffixIndependent: Bool { true }
 }
 
 extension Qwen3VL {

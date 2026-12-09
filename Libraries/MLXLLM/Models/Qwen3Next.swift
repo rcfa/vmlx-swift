@@ -173,6 +173,9 @@ final class Qwen3NextMLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if let fused = LaneQMM.fusedGateUpSwiGLU(x, gate: gateProj, up: upProj) {
+            return downProj(fused)
+        }
         // Fuses silu(gate) * up into 1 Metal dispatch instead of 2.
         let activated = _compiledSwiGLU(gateProj(x), upProj(x))
         return downProj(activated)
@@ -381,7 +384,7 @@ final class Qwen3NextSparseMoeBlock: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var gates = gate(x)
+        var gates = PrefillQMMNAX.narrowLinear(gate, x)
         gates = MLX.softmax(gates, axis: -1, precise: true)
 
         let k = topK

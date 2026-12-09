@@ -41,7 +41,7 @@ public enum Qwen4ExpBF16Affine {
             lock.lock()
             verdicts[key] = equal
             lock.unlock()
-            FileHandle.standardError.write(
+            RuntimeDiagnostics.write(
                 Data(
                     "[Qwen4Exp] bf16_affine_rows kind=\(kind) K=\(k) N=\(n) rows=\(rows) admitted=\(equal)\n"
                         .utf8))
@@ -62,7 +62,7 @@ public enum Qwen4ExpBF16Affine {
         let inserted = reportedSignatures.insert(signature).inserted
         diagnosticLock.unlock()
         guard inserted else { return }
-        FileHandle.standardError.write(Data(
+        RuntimeDiagnostics.write(Data(
             ("[Qwen4Exp] bf16_affine_dispatch op=\(operation) native=\(native) "
                 + "input=\(input.dtype) weight=\(weight.dtype) scales=\(scales.dtype) "
                 + "biases=\(String(describing: biases?.dtype)) gs=\(groupSize) bits=\(bits)\n").utf8))
@@ -571,6 +571,13 @@ public enum Qwen4ExpBF16Affine {
             // without this the promoted result poisons the residual stream
             // and disables every dtype-gated fused kernel downstream
             // (measured 40 -> 25 tok/s on JANG_2L).
+            if mode == .affine, let biases,
+                let fast = PrefillQMMNAX.matmul(
+                    input, weight: weight, scales: scales, biases: biases,
+                    groupSize: groupSize, bits: bits)
+            {
+                return fast
+            }
             return quantizedMM(
                 input, weight, scales: scales, biases: biases,
                 transpose: true, groupSize: groupSize, bits: bits, mode: mode
@@ -596,6 +603,13 @@ public enum Qwen4ExpBF16Affine {
                     grid: (rows * 32, ((outputDimensions + 7) / 8) * 2, 1), threadGroup: (32, 2, 1),
                     outputShapes: [[rows, outputDimensions]], outputDTypes: [.bfloat16])[0]
             })
+        {
+            return fast
+        }
+        if rows >= 17,
+            let fast = PrefillQMMNAX.matmul(
+                input, weight: weight, scales: scales, biases: biases,
+                groupSize: groupSize, bits: bits)
         {
             return fast
         }

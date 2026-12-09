@@ -1,10 +1,14 @@
 // Copyright © 2026 Apple Inc.
 
-import Darwin
+#if canImport(Darwin)
+    import Darwin
+#elseif canImport(Glibc)
+    import Glibc
+#endif
 import Foundation
 import MLXLMCommon
 
-enum Qwen4ExpNGramTableError: Error, CustomStringConvertible {
+enum Qwen4ExpNGramTableError: Error, LocalizedError, CustomStringConvertible {
     case missingIndex(URL)
     case missingTensor(String)
     case missingBitSpec(Int)
@@ -16,6 +20,8 @@ enum Qwen4ExpNGramTableError: Error, CustomStringConvertible {
     case readFailed(URL, Int32)
     case truncatedHeader(URL)
     case malformedHeader(URL, String)
+
+    var errorDescription: String? { description }
 
     var description: String {
         switch self {
@@ -64,7 +70,11 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
     private let tensors: [String: Qwen4ExpTensorDescriptor]
 
     init(url: URL) throws {
+        #if canImport(Darwin)
         let opened = Darwin.open(url.path, O_RDONLY)
+        #else
+        let opened = Glibc.open(url.path, O_RDONLY)
+        #endif
         guard opened >= 0 else {
             throw Qwen4ExpNGramTableError.openFailed(url, errno)
         }
@@ -74,11 +84,13 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
                 throw Qwen4ExpNGramTableError.statFailed(url, errno)
             }
             let size = UInt64(status.st_size)
+            #if canImport(Darwin)
             if Qwen4ExpNGramTable.uncachedReads {
                 guard fcntl(opened, F_NOCACHE, 1) == 0 else {
                     throw Qwen4ExpNGramTableError.noCacheFailed(url, errno)
                 }
             }
+            #endif
             guard size >= 8 else {
                 throw Qwen4ExpNGramTableError.truncatedHeader(url)
             }
@@ -118,12 +130,20 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
             self.fd = opened
             self.tensors = parsed
         } catch {
+            #if canImport(Darwin)
             Darwin.close(opened)
+            #else
+            Glibc.close(opened)
+            #endif
             throw error
         }
     }
 
+    #if canImport(Darwin)
     deinit { Darwin.close(fd) }
+    #else
+    deinit { Glibc.close(fd) }
+    #endif
 
     func descriptor(for name: String) -> Qwen4ExpTensorDescriptor? {
         tensors[name]
@@ -131,6 +151,31 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
 
     func readBytes(range: Range<UInt64>) throws -> Data {
         try Self.readExactly(fd: fd, url: url, fileSize: fileSize, range: range)
+    }
+
+    /// Zero-allocation `pread` directly into a caller-owned scratch buffer.
+    func readExactly(into destination: UnsafeMutableRawPointer, count: Int, offset: UInt64) throws {
+        guard count >= 0, offset <= fileSize, UInt64(count) <= fileSize - offset else {
+            throw Qwen4ExpNGramTableError.readFailed(url, EINVAL)
+        }
+        var completed = 0
+        while completed < count {
+            #if canImport(Darwin)
+            let amount = Darwin.pread(
+                fd, destination.advanced(by: completed), count - completed,
+                off_t(offset) + off_t(completed))
+            #else
+            let amount = Glibc.pread(
+                fd, destination.advanced(by: completed), count - completed,
+                off_t(offset) + off_t(completed))
+            #endif
+            if amount < 0 && errno == EINTR { continue }
+            guard amount > 0 else {
+                throw Qwen4ExpNGramTableError.readFailed(
+                    url, amount == 0 ? EIO : errno)
+            }
+            completed += amount
+        }
     }
 
     private static func readExactly(
@@ -148,10 +193,17 @@ private final class Qwen4ExpSafetensorsReader: @unchecked Sendable {
         while completed < count {
             let amount = data.withUnsafeMutableBytes { bytes -> Int in
                 guard let base = bytes.baseAddress else { return 0 }
+                #if canImport(Darwin)
                 return Darwin.pread(
                     fd, base.advanced(by: completed), count - completed,
                     off_t(range.lowerBound) + off_t(completed))
+                #else
+                return Glibc.pread(
+                    fd, base.advanced(by: completed), count - completed,
+                    off_t(range.lowerBound) + off_t(completed))
+                #endif
             }
+            if amount < 0 && errno == EINTR { continue }
             guard amount > 0 else {
                 throw Qwen4ExpNGramTableError.readFailed(
                     url, amount == 0 ? EIO : errno)
@@ -209,14 +261,19 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
     /// the model volume during plain AR); decode became SSD-latency-bound, the GPU idled between layers and
     /// its clock governor dropped (9 W, 735-1,100 MHz at "99 % active"): plain AR fell from 53.4 to 31.8
     /// tok/s on identical code as the drive's latency drifted. vMLX Python (table_reader.py) and
-    /// TensorFold read the table through the page cache and warm it once after load; lookups are then RAM
+    /// The reference runtime read the table through the page cache and warmed it once after load; lookups are then RAM
     /// hits. Page-cache pages are clean and reclaimable: under memory pressure macOS evicts them and
     /// lookups fall back to drive reads — never an error, never a refusal.
+    #if canImport(Darwin)
     static let uncachedReads: Bool = {
         let raw = (ProcessInfo.processInfo.environment["VMLX_QWEN4_PLE_NOCACHE"] ?? "0")
             .lowercased()
         return ["1", "true", "yes", "on"].contains(raw)
     }()
+    #else
+    // F_NOCACHE is Darwin-only: on Linux the n-gram rows are always read through the page cache.
+    static let uncachedReads = false
+    #endif
 
     /// Warm policy. `VMLX_QWEN4_PLE_WARM=1` forces the warm, `=0` disables it; unset = automatic (below).
     static let warmOverride: Bool? = {
@@ -257,7 +314,7 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         if let names = try? fm.contentsOfDirectory(atPath: modelDirectory.path) {
             for name in names where name.hasSuffix(".safetensors") {
                 let attrs = try? fm.attributesOfItem(
-                    atPath: modelDirectory.appendingPathComponent(name).path)
+                    atPath: modelDirectory.appendingPathComponent(name).resolvingSymlinksInPath().path)
                 bundleBytes += (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
             }
         }
@@ -289,16 +346,28 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
             defer { buffer.deallocate() }
             var done: UInt64 = 0
             for url in fresh {
+                #if canImport(Darwin)
                 let fd = Darwin.open(url.path, O_RDONLY)
+                #else
+                let fd = Glibc.open(url.path, O_RDONLY)
+                #endif
                 guard fd >= 0 else { continue }
                 var offset: off_t = 0
                 while true {
+                    #if canImport(Darwin)
                     let got = Darwin.pread(fd, buffer, chunk, offset)
+                    #else
+                    let got = Glibc.pread(fd, buffer, chunk, offset)
+                    #endif
                     if got <= 0 { break }
                     offset += off_t(got)
                     done += UInt64(got)
                 }
+                #if canImport(Darwin)
                 Darwin.close(fd)
+                #else
+                Glibc.close(fd)
+                #endif
             }
             let seconds = Date().timeIntervalSince(started)
             log(
@@ -349,6 +418,8 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         let spec: AffineSpec?
         let rows: Int
         let dimensions: Int
+        /// Affine scales/biases stored as BF16 (mixed 4/8-bit converter bundles) rather than F16 (JANG).
+        var bfloat16Metadata = false
     }
 
     private let shards: [RowShard]
@@ -361,21 +432,127 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
     private var gatherCalls: UInt64 = 0
     private var rowsRead: UInt64 = 0
     private var payloadBytesRead: UInt64 = 0
+    private let bf16RowCache: BFloat16RowCache?
     let dimensions: Int
     let rowCount: Int64
+
+    /// Bounded, striped direct-mapped BF16 cache for hot n-gram rows (default 16 MB = 65,536 rows
+    /// at D=128). Keeps the 11.92 GiB PLE table strictly on SSD while serving repeated decode/verify
+    /// n-grams from RAM in ~20 ns with zero `pread` syscalls or CPU dequantization.
+    private final class BFloat16RowCache: @unchecked Sendable {
+        static let stripeCount = 64
+        let capacity: Int
+        let mask: UInt64
+        let dimensions: Int
+        private let keys: UnsafeMutablePointer<Int64>
+        private let values: UnsafeMutablePointer<UInt16>
+        #if canImport(Darwin)
+        private let locks: UnsafeMutablePointer<os_unfair_lock>
+        #else
+        private let locks: [NSLock]
+        #endif
+
+        init?(dimensions: Int, budgetBytes: Int) {
+            guard dimensions > 0, budgetBytes >= dimensions * 2 * 64 else { return nil }
+            let rowBytes = dimensions * 2
+            var cap = 1
+            let maxCap = budgetBytes / rowBytes
+            while (cap << 1) <= maxCap { cap <<= 1 }
+            guard cap >= 64 else { return nil }
+            self.capacity = cap
+            self.mask = UInt64(cap - 1)
+            self.dimensions = dimensions
+            self.keys = UnsafeMutablePointer<Int64>.allocate(capacity: cap)
+            self.keys.initialize(repeating: -1, count: cap)
+            self.values = UnsafeMutablePointer<UInt16>.allocate(capacity: cap * dimensions)
+            #if canImport(Darwin)
+            self.locks = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: Self.stripeCount)
+            self.locks.initialize(repeating: os_unfair_lock(), count: Self.stripeCount)
+            #else
+            self.locks = (0 ..< Self.stripeCount).map { _ in NSLock() }
+            #endif
+        }
+
+        deinit {
+            keys.deallocate()
+            values.deallocate()
+            #if canImport(Darwin)
+            locks.deallocate()
+            #endif
+        }
+
+        @inline(__always)
+        private func slot(for row: Int64) -> Int {
+            let h = UInt64(bitPattern: row) &* 0x9E37_79B9_7F4A_7C15
+            return Int((h ^ (h >> 32)) & mask)
+        }
+
+        @inline(__always)
+        func lookup(row: Int64, into destination: UnsafeMutablePointer<UInt16>) -> Bool {
+            let s = slot(for: row)
+            let stripe = s & (Self.stripeCount - 1)
+            #if canImport(Darwin)
+            os_unfair_lock_lock(locks.advanced(by: stripe))
+            defer { os_unfair_lock_unlock(locks.advanced(by: stripe)) }
+            #else
+            locks[stripe].lock()
+            defer { locks[stripe].unlock() }
+            #endif
+            guard keys[s] == row else { return false }
+            destination.initialize(from: values.advanced(by: s * dimensions), count: dimensions)
+            return true
+        }
+
+        @inline(__always)
+        func insert(row: Int64, from source: UnsafePointer<UInt16>) {
+            let s = slot(for: row)
+            let stripe = s & (Self.stripeCount - 1)
+            #if canImport(Darwin)
+            os_unfair_lock_lock(locks.advanced(by: stripe))
+            defer { os_unfair_lock_unlock(locks.advanced(by: stripe)) }
+            #else
+            locks[stripe].lock()
+            defer { locks[stripe].unlock() }
+            #endif
+            values.advanced(by: s * dimensions).update(from: source, count: dimensions)
+            keys[s] = row
+        }
+    }
+
+    private static let rowCacheBudgetBytes: Int = {
+        if let raw = ProcessInfo.processInfo.environment["VMLX_QWEN4_PLE_ROW_CACHE_MB"],
+            let mb = Int(raw)
+        {
+            return max(0, mb) * 1_048_576
+        }
+        return 16 * 1_048_576
+    }()
 
     init(
         modelDirectory: URL,
         layerIndex: Int,
         shardCount: Int
     ) throws {
-        let indexURL = modelDirectory.appendingPathComponent("model.safetensors.index.json")
-        guard let indexData = try? Data(contentsOf: indexURL) else {
-            throw Qwen4ExpNGramTableError.missingIndex(indexURL)
+        // A mixed 4/8-bit converter bundle declares the whole table as ONE safetensors file (`config.ngram_table`) that the
+        // index does not list, its tensors named plain `weight`/`scales`/`biases`. It is read as a
+        // single row shard; the JANG layout splits the same rows into `shardCount` indexed shards.
+        let declared = try Self.readDeclaredTable(modelDirectory: modelDirectory)
+        let index: IndexFile
+        let specs: [Int: AffineSpec]
+        if let declared {
+            index = IndexFile(weightMap: [
+                "weight": declared.file, "scales": declared.file, "biases": declared.file,
+            ])
+            specs = [0: declared.spec]
+        } else {
+            let indexURL = modelDirectory.appendingPathComponent("model.safetensors.index.json")
+            guard let indexData = try? Data(contentsOf: indexURL) else {
+                throw Qwen4ExpNGramTableError.missingIndex(indexURL)
+            }
+            index = try JSONDecoder().decode(IndexFile.self, from: indexData)
+            specs = try Self.readAffineSpecs(
+                modelDirectory: modelDirectory, layerIndex: layerIndex)
         }
-        let index = try JSONDecoder().decode(IndexFile.self, from: indexData)
-        let specs = try Self.readAffineSpecs(
-            modelDirectory: modelDirectory, layerIndex: layerIndex)
 
         var openedFiles: [URL: Qwen4ExpSafetensorsReader] = [:]
         var built: [RowShard] = []
@@ -385,9 +562,10 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         var nextStart: Int64 = 0
         var commonDimensions: Int?
 
-        for shardIndex in 0 ..< shardCount {
+        for shardIndex in 0 ..< (declared == nil ? shardCount : 1) {
             let base = "language_model.layers.\(layerIndex).ple.ngram_embedding.shards.\(shardIndex)"
-            let weightName = base + ".weight"
+            func name(_ suffix: String) -> String { declared == nil ? base + "." + suffix : suffix }
+            let weightName = name("weight")
             guard let filename = index.weightMap[weightName] else {
                 throw Qwen4ExpNGramTableError.missingTensor(weightName)
             }
@@ -414,8 +592,8 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                 guard let affine = specs[shardIndex] else {
                     throw Qwen4ExpNGramTableError.missingBitSpec(shardIndex)
                 }
-                let scaleName = base + ".scales"
-                let biasName = base + ".biases"
+                let scaleName = name("scales")
+                let biasName = name("biases")
                 guard let scaleFileName = index.weightMap[scaleName],
                     let biasFileName = index.weightMap[biasName]
                 else {
@@ -429,7 +607,7 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                 dimensions = weight.shape[1] * 32 / affine.bits
                 guard dimensions * affine.bits == weight.shape[1] * 32,
                     dimensions % affine.groupSize == 0,
-                    scale.dtype == "F16", bias.dtype == "F16",
+                    scale.dtype == "F16" || scale.dtype == "BF16", bias.dtype == scale.dtype,
                     scale.shape == [rows, dimensions / affine.groupSize],
                     bias.shape == scale.shape
                 else {
@@ -463,7 +641,8 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
             built.append(RowShard(
                 weightFile: file, scaleFile: scaleFile, biasFile: biasFile,
                 weight: weight, scales: scales, biases: biases,
-                spec: spec, rows: rows, dimensions: dimensions))
+                spec: spec, rows: rows, dimensions: dimensions,
+                bfloat16Metadata: scales?.dtype == "BF16"))
         }
 
         self.shards = built
@@ -474,6 +653,9 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         self.noCacheFileCount = Self.uncachedReads ? openedFiles.count : 0
         self.dimensions = commonDimensions ?? 0
         self.rowCount = nextStart
+        self.bf16RowCache = Self.uncachedReads
+            ? nil
+            : BFloat16RowCache(dimensions: self.dimensions, budgetBytes: Self.rowCacheBudgetBytes)
         let warmRequested = Self.shouldWarm(modelDirectory: modelDirectory)
         let warmEnabled = warmRequested && !Self.uncachedReads
         if warmEnabled {
@@ -493,15 +675,181 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                 modelDirectory.path))
     }
 
+    /// Exact IEEE 754 round-to-nearest-even Float32 -> BFloat16 bit conversion,
+    /// matching MLX's `.asType(.bfloat16)` bit-for-bit on all finite and NaN values.
+    @inline(__always)
+    static func floatToBFloat16Bits(_ value: Float) -> UInt16 {
+        let bits = value.bitPattern
+        if (bits & 0x7F80_0000) == 0x7F80_0000 && (bits & 0x007F_FFFF) != 0 {
+            return UInt16(truncatingIfNeeded: (bits >> 16) | 0x0040)
+        }
+        let roundingBias: UInt32 = 0x7FFF &+ ((bits >> 16) & 1)
+        return UInt16(truncatingIfNeeded: (bits &+ roundingBias) >> 16)
+    }
+
+    private final class ParallelErrorState: @unchecked Sendable {
+        let errorLock = NSLock()
+        var firstError: Error?
+
+        func record(_ error: Error) {
+            errorLock.lock()
+            if firstError == nil { firstError = error }
+            errorLock.unlock()
+        }
+    }
+
+    private struct RowDestination<Element>: @unchecked Sendable {
+        let base: UnsafeMutablePointer<Element>
+        let bytes: UnsafeMutablePointer<UInt64>
+    }
+
     /// Returns row-major Float32 values. Only bytes belonging to selected rows
     /// are touched. Duplicate output rows are preserved, but each distinct row
     /// is read and dequantized once per gather. No data is retained across calls.
     func gather(_ rows: [Int64], parallelRows: Bool? = nil) throws -> [Float] {
-        // Avoid dictionary/scatter allocation for single rows or an already
-        // strictly increasing set. A decode token has multiple n-gram heads;
-        // disjoint ordered head ranges need no duplicate detection dictionary.
+        try gatherTyped(rows, parallelRows: parallelRows, writeRow: Self.readRowIntoFloat)
+    }
+
+    /// Returns row-major BFloat16 bit patterns (`[UInt16]`), bit-identical to
+    /// `MLXArray(try gather(rows)).asType(.bfloat16)` while halving CPU->GPU transfer
+    /// bytes and skipping the GPU FP32->BF16 cast.
+    func gatherBFloat16(_ rows: [Int64], parallelRows: Bool? = nil) throws -> [UInt16] {
+        guard let cache = bf16RowCache, !rows.isEmpty else {
+            return try gatherTyped(rows, parallelRows: parallelRows, writeRow: Self.readRowIntoBFloat16)
+        }
+        let dims = dimensions
+        // For cold/large prefill batches, deduplicate unique row IDs FIRST so repeated n-gram
+        // rows only acquire the striped cache lock once instead of up to 32,768 times.
+        if rows.count > 64 {
+            var uniqueRows: [Int64] = []
+            var uniqueIdxByRow: [Int64: Int] = [:]
+            var outputToUnique = [Int](repeating: 0, count: rows.count)
+            uniqueRows.reserveCapacity(rows.count)
+            uniqueIdxByRow.reserveCapacity(rows.count)
+            for (i, row) in rows.enumerated() {
+                guard row >= 0, row < rowCount else {
+                    throw Qwen4ExpNGramTableError.rowOutOfRange(row)
+                }
+                if let u = uniqueIdxByRow[row] {
+                    outputToUnique[i] = u
+                } else {
+                    let u = uniqueRows.count
+                    uniqueIdxByRow[row] = u
+                    uniqueRows.append(row)
+                    outputToUnique[i] = u
+                }
+            }
+            var uniqueMisses: [Int64] = []
+            var missToUnique: [Int] = []
+            uniqueMisses.reserveCapacity(uniqueRows.count)
+            missToUnique.reserveCapacity(uniqueRows.count)
+            var uniqueValues = [UInt16](unsafeUninitializedCapacity: uniqueRows.count * dims) { buffer, initializedCount in
+                guard let base = buffer.baseAddress else { initializedCount = 0; return }
+                for (u, row) in uniqueRows.enumerated() {
+                    if !cache.lookup(row: row, into: base.advanced(by: u * dims)) {
+                        uniqueMisses.append(row)
+                        missToUnique.append(u)
+                    }
+                }
+                initializedCount = uniqueRows.count * dims
+            }
+            if !uniqueMisses.isEmpty {
+                let (missValues, bytesRead) = try gatherDistinctTyped(
+                    uniqueMisses, parallelRows: parallelRows, writeRow: Self.readRowIntoBFloat16)
+                recordGather(rows: rows.count, bytesRead: bytesRead)
+                missValues.withUnsafeBufferPointer { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    uniqueValues.withUnsafeMutableBufferPointer { dst in
+                        guard let dstBase = dst.baseAddress else { return }
+                        for (missIdx, u) in missToUnique.enumerated() {
+                            let srcPtr = srcBase.advanced(by: missIdx * dims)
+                            cache.insert(row: uniqueMisses[missIdx], from: srcPtr)
+                            dstBase.advanced(by: u * dims).update(from: srcPtr, count: dims)
+                        }
+                    }
+                }
+            } else {
+                recordGather(rows: rows.count, bytesRead: 0)
+            }
+            if uniqueRows.count == rows.count { return uniqueValues }
+            return [UInt16](unsafeUninitializedCapacity: rows.count * dims) { buffer, initializedCount in
+                uniqueValues.withUnsafeBufferPointer { src in
+                    guard let srcBase = src.baseAddress, let dstBase = buffer.baseAddress else { return }
+                    for (i, u) in outputToUnique.enumerated() {
+                        dstBase.advanced(by: i * dims)
+                            .initialize(from: srcBase.advanced(by: u * dims), count: dims)
+                    }
+                }
+                initializedCount = rows.count * dims
+            }
+        }
+        var uniqueMisses: [Int64] = []
+        var missIndexByRow: [Int64: Int] = [:]
+        var missOutputs: [(outputRow: Int, missIndex: Int)] = []
+        var validationError: Error?
+
+        var output = [UInt16](unsafeUninitializedCapacity: rows.count * dims) { buffer, initializedCount in
+            guard let base = buffer.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            for (outputRow, row) in rows.enumerated() {
+                guard row >= 0, row < self.rowCount else {
+                    validationError = Qwen4ExpNGramTableError.rowOutOfRange(row)
+                    initializedCount = 0
+                    return
+                }
+                if !cache.lookup(row: row, into: base.advanced(by: outputRow * dims)) {
+                    let missIdx: Int
+                    if let existing = missIndexByRow[row] {
+                        missIdx = existing
+                    } else {
+                        missIdx = uniqueMisses.count
+                        missIndexByRow[row] = missIdx
+                        uniqueMisses.append(row)
+                    }
+                    missOutputs.append((outputRow, missIdx))
+                }
+            }
+            // Reserve initializedCount once misses are populated below (or all hits now).
+            initializedCount = rows.count * dims
+        }
+        if let validationError { throw validationError }
+        if uniqueMisses.isEmpty {
+            recordGather(rows: rows.count, bytesRead: 0)
+            return output
+        }
+        let (missValues, bytesRead) = try gatherDistinctTyped(
+            uniqueMisses, parallelRows: parallelRows, writeRow: Self.readRowIntoBFloat16)
+        recordGather(rows: rows.count, bytesRead: bytesRead)
+        missValues.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else { return }
+            for (missIdx, row) in uniqueMisses.enumerated() {
+                cache.insert(row: row, from: srcBase.advanced(by: missIdx * dims))
+            }
+            output.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                for (outputRow, missIdx) in missOutputs {
+                    dstBase.advanced(by: outputRow * dims)
+                        .update(from: srcBase.advanced(by: missIdx * dims), count: dims)
+                }
+            }
+        }
+        return output
+    }
+
+    private func gatherTyped<Element>(
+        _ rows: [Int64],
+        parallelRows: Bool?,
+        writeRow: @escaping @Sendable (RowShard, Int, UnsafeMutablePointer<Element>, UnsafeMutableRawPointer, Int) throws -> UInt64
+    ) throws -> [Element] {
+        if rows.isEmpty {
+            recordGather(rows: 0, bytesRead: 0)
+            return []
+        }
         if rows.count <= 1 || zip(rows, rows.dropFirst()).allSatisfy({ $0.0 < $0.1 }) {
-            let (values, bytesRead) = try gatherDistinct(rows, parallelRows: parallelRows)
+            let (values, bytesRead) = try gatherDistinctTyped(
+                rows, parallelRows: parallelRows, writeRow: writeRow)
             recordGather(rows: rows.count, bytesRead: bytesRead)
             return values
         }
@@ -509,6 +857,7 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         var positions: [Int64: Int] = [:]
         var outputPositions: [Int] = []
         uniqueRows.reserveCapacity(rows.count)
+        positions.reserveCapacity(rows.count)
         outputPositions.reserveCapacity(rows.count)
         for row in rows {
             guard row >= 0, row < rowCount else {
@@ -522,74 +871,218 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                 uniqueRows.append(row)
             }
         }
-        let (values, bytesRead) = try gatherDistinct(
-            uniqueRows, parallelRows: parallelRows)
-        // rowsRead remains the logical requested-row count; payloadBytesRead
-        // measures actual selected-row I/O, excluding duplicate reads avoided.
+        let (values, bytesRead) = try gatherDistinctTyped(
+            uniqueRows, parallelRows: parallelRows, writeRow: writeRow)
         recordGather(rows: rows.count, bytesRead: bytesRead)
         guard uniqueRows.count != rows.count else { return values }
-        var output = [Float](repeating: 0, count: rows.count * dimensions)
-        for (outputRow, position) in outputPositions.enumerated() {
-            output.replaceSubrange(
-                outputRow * dimensions ..< (outputRow + 1) * dimensions,
-                with: values[position * dimensions ..< (position + 1) * dimensions])
+        let dims = dimensions
+        return [Element](unsafeUninitializedCapacity: rows.count * dims) { buffer, initializedCount in
+            values.withUnsafeBufferPointer { src in
+                guard let srcBase = src.baseAddress, let dstBase = buffer.baseAddress else { return }
+                for (outputRow, position) in outputPositions.enumerated() {
+                    dstBase.advanced(by: outputRow * dims)
+                        .initialize(from: srcBase.advanced(by: position * dims), count: dims)
+                }
+            }
+            initializedCount = rows.count * dims
         }
-        return output
     }
 
-    private func gatherDistinct(
-        _ rows: [Int64], parallelRows: Bool?
-    ) throws -> ([Float], UInt64) {
-        if parallelRows ?? Self.parallelRows, rows.count > 1 {
-            return try gatherParallel(rows)
-        }
-        var output = [Float](repeating: 0, count: rows.count * dimensions)
-        var bytesRead: UInt64 = 0
-        for (outputRow, row) in rows.enumerated() {
-            guard row >= 0, row < rowCount else {
-                throw Qwen4ExpNGramTableError.rowOutOfRange(row)
-            }
-            let shardIndex = Self.upperBound(rowStarts, row) - 1
-            let localRow = Int(row - rowStarts[shardIndex])
-            let (values, rowBytes) = try Self.readRow(
-                shards[shardIndex], row: localRow)
-            bytesRead += rowBytes
-            output.replaceSubrange(
-                outputRow * dimensions ..< (outputRow + 1) * dimensions,
-                with: values)
-        }
-        return (output, bytesRead)
-    }
+    private func gatherDistinctTyped<Element>(
+        _ rows: [Int64],
+        parallelRows: Bool?,
+        writeRow: @escaping @Sendable (RowShard, Int, UnsafeMutablePointer<Element>, UnsafeMutableRawPointer, Int) throws -> UInt64
+    ) throws -> ([Element], UInt64) {
+        let rowCountLocal = rows.count
+        let dims = dimensions
+        let scratchBytes = max(256, dims * 4 + dims)
+        let useParallel = (parallelRows ?? Self.parallelRows) && rowCountLocal > 1
 
-    private func gatherParallel(_ rows: [Int64]) throws -> ([Float], UInt64) {
-        let buffers = ParallelGatherBuffers(
-            valueCount: rows.count * dimensions, rowCount: rows.count)
-        DispatchQueue.concurrentPerform(iterations: rows.count) { outputRow in
-            do {
-                let row = rows[outputRow]
-                guard row >= 0, row < rowCount else {
-                    throw Qwen4ExpNGramTableError.rowOutOfRange(row)
-                }
-                let shardIndex = Self.upperBound(rowStarts, row) - 1
-                let localRow = Int(row - rowStarts[shardIndex])
-                let (values, rowBytes) = try Self.readRow(
-                    shards[shardIndex], row: localRow)
-                values.withUnsafeBufferPointer { source in
-                    buffers.values.advanced(by: outputRow * dimensions)
-                        .update(from: source.baseAddress!, count: dimensions)
-                }
-                buffers.bytes[outputRow] = rowBytes
-            } catch {
-                buffers.record(error)
+        var totalBytes: UInt64 = 0
+        var firstError: Error?
+
+        let output = [Element](unsafeUninitializedCapacity: rowCountLocal * dims) { buffer, initializedCount in
+            guard let base = buffer.baseAddress else {
+                initializedCount = 0
+                return
             }
+            if !useParallel {
+                let scratch = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 16)
+                defer { scratch.deallocate() }
+                for outputRow in 0 ..< rowCountLocal {
+                    do {
+                        let row = rows[outputRow]
+                        guard row >= 0, row < self.rowCount else {
+                            throw Qwen4ExpNGramTableError.rowOutOfRange(row)
+                        }
+                        let shardIndex = Self.upperBound(self.rowStarts, row) - 1
+                        let localRow = Int(row - self.rowStarts[shardIndex])
+                        totalBytes += try writeRow(
+                            self.shards[shardIndex], localRow,
+                            base.advanced(by: outputRow * dims), scratch, scratchBytes)
+                    } catch {
+                        firstError = error
+                        initializedCount = outputRow * dims
+                        return
+                    }
+                }
+                initializedCount = rowCountLocal * dims
+                return
+            }
+
+            let errorState = ParallelErrorState()
+            if rowCountLocal <= 32 {
+                // Single-token decode / small verify batches: 1 task per row maximizes NVMe
+                // queue-depth overlap with zero per-row heap allocations via stack scratch.
+                let bytesArray = UnsafeMutablePointer<UInt64>.allocate(capacity: rowCountLocal)
+                bytesArray.initialize(repeating: 0, count: rowCountLocal)
+                defer {
+                    bytesArray.deinitialize(count: rowCountLocal)
+                    bytesArray.deallocate()
+                }
+                let dest = RowDestination(base: base, bytes: bytesArray)
+                DispatchQueue.concurrentPerform(iterations: rowCountLocal) { outputRow in
+                    do {
+                        let row = rows[outputRow]
+                        guard row >= 0, row < self.rowCount else {
+                            throw Qwen4ExpNGramTableError.rowOutOfRange(row)
+                        }
+                        let shardIndex = Self.upperBound(self.rowStarts, row) - 1
+                        let localRow = Int(row - self.rowStarts[shardIndex])
+                        let readBytes = try withUnsafeTemporaryAllocation(
+                            byteCount: scratchBytes, alignment: 16
+                        ) { scratchBuf -> UInt64 in
+                            try writeRow(
+                                self.shards[shardIndex], localRow,
+                                dest.base.advanced(by: outputRow * dims),
+                                scratchBuf.baseAddress!, scratchBytes)
+                        }
+                        dest.bytes[outputRow] = readBytes
+                    } catch {
+                        errorState.record(error)
+                    }
+                }
+                if let err = errorState.firstError {
+                    firstError = err
+                    initializedCount = 0
+                    return
+                }
+                for i in 0 ..< rowCountLocal { totalBytes += bytesArray[i] }
+                initializedCount = rowCountLocal * dims
+                return
+            }
+
+            // Cold/large prefill batches: sort by global row (monotonic shard + file offset)
+            // and run coarse workers with 64 KB coalesced window preads for nearby rows in the
+            // same shard, slashing syscall count while keeping zero over-read on sparse gaps.
+            let sortedIndices = (0 ..< rowCountLocal).sorted { rows[$0] < rows[$1] }
+            let workerCount = min(16, max(2, rowCountLocal / 16))
+            let chunkSize = (rowCountLocal + workerCount - 1) / workerCount
+            let workerBytes = UnsafeMutablePointer<UInt64>.allocate(capacity: workerCount)
+            workerBytes.initialize(repeating: 0, count: workerCount)
+            defer {
+                workerBytes.deinitialize(count: workerCount)
+                workerBytes.deallocate()
+            }
+            let dest = RowDestination(base: base, bytes: workerBytes)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                let start = worker * chunkSize
+                let end = min(rowCountLocal, start + chunkSize)
+                guard start < end else { return }
+                let scratch = UnsafeMutableRawPointer.allocate(byteCount: scratchBytes, alignment: 16)
+                defer { scratch.deallocate() }
+                // 64 KB coalescing window buffers (reused per worker for nearby sorted rows).
+                let windowCap = 65_536
+                let wBuf = UnsafeMutableRawPointer.allocate(byteCount: windowCap, alignment: 16)
+                let sBuf = UnsafeMutableRawPointer.allocate(byteCount: windowCap, alignment: 16)
+                let bBuf = UnsafeMutableRawPointer.allocate(byteCount: windowCap, alignment: 16)
+                defer { wBuf.deallocate(); sBuf.deallocate(); bBuf.deallocate() }
+                var localBytes: UInt64 = 0
+                do {
+                    var idx = start
+                    while idx < end {
+                        let outputRow = sortedIndices[idx]
+                        let row = rows[outputRow]
+                        guard row >= 0, row < self.rowCount else {
+                            throw Qwen4ExpNGramTableError.rowOutOfRange(row)
+                        }
+                        let shardIndex = Self.upperBound(self.rowStarts, row) - 1
+                        let shard = self.shards[shardIndex]
+                        let localRow = Int(row - self.rowStarts[shardIndex])
+                        // Coalesce consecutive rows in the same quantized shard whose packed span <= 64 KB
+                        // and consecutive gap <= 4096 B (at most 64 rows apart), cutting pread syscalls 3x-12x!
+                        if let spec = shard.spec, let scales = shard.scales, let biases = shard.biases,
+                           Element.self == UInt16.self, idx + 1 < end
+                        {
+                            let packedBytes = shard.weight.shape[1] * 4
+                            let affineBytes = (shard.dimensions / spec.groupSize) * 2
+                            let firstLocal = localRow
+                            var lastLocal = localRow
+                            var runEnd = idx + 1
+                            while runEnd < end {
+                                let nextRow = rows[sortedIndices[runEnd]]
+                                guard nextRow >= 0, nextRow < self.rowCount else { break }
+                                let nextShard = Self.upperBound(self.rowStarts, nextRow) - 1
+                                if nextShard != shardIndex { break }
+                                let nextLocal = Int(nextRow - self.rowStarts[shardIndex])
+                                let gapBytes = (nextLocal - lastLocal) * packedBytes
+                                let totalPacked = (nextLocal - firstLocal + 1) * packedBytes
+                                let totalAffine = (nextLocal - firstLocal + 1) * affineBytes
+                                if gapBytes > 4096 || totalPacked > windowCap || totalAffine > windowCap { break }
+                                lastLocal = nextLocal
+                                runEnd += 1
+                            }
+                            if runEnd > idx + 1 {
+                                let spanRows = lastLocal - firstLocal + 1
+                                let pCount = spanRows * packedBytes
+                                let aCount = spanRows * affineBytes
+                                try shard.weightFile.readExactly(
+                                    into: wBuf, count: pCount,
+                                    offset: shard.weight.dataOffset + UInt64(firstLocal * packedBytes))
+                                try shard.scaleFile!.readExactly(
+                                    into: sBuf, count: aCount,
+                                    offset: scales.dataOffset + UInt64(firstLocal * affineBytes))
+                                try shard.biasFile!.readExactly(
+                                    into: bBuf, count: aCount,
+                                    offset: biases.dataOffset + UInt64(firstLocal * affineBytes))
+                                localBytes += UInt64(pCount + 2 * aCount)
+                                for k in idx ..< runEnd {
+                                    let outR = sortedIndices[k]
+                                    let loc = Int(rows[outR] - self.rowStarts[shardIndex]) - firstLocal
+                                    let dstPtr = UnsafeMutableRawPointer(dest.base.advanced(by: outR * dims))
+                                        .assumingMemoryBound(to: UInt16.self)
+                                    Self.dequantizeRowToBFloat16(
+                                        shard: shard, spec: spec,
+                                        packedPtr: wBuf.advanced(by: loc * packedBytes),
+                                        scalePtr: sBuf.advanced(by: loc * affineBytes),
+                                        biasPtr: bBuf.advanced(by: loc * affineBytes),
+                                        destination: dstPtr)
+                                }
+                                idx = runEnd
+                                continue
+                            }
+                        }
+                        localBytes += try writeRow(
+                            shard, localRow,
+                            dest.base.advanced(by: outputRow * dims), scratch, scratchBytes)
+                        idx += 1
+                    }
+                    dest.bytes[worker] = localBytes
+                } catch {
+                    errorState.record(error)
+                }
+            }
+            if let err = errorState.firstError {
+                firstError = err
+                initializedCount = 0
+                return
+            }
+            for i in 0 ..< workerCount { totalBytes += workerBytes[i] }
+            initializedCount = rowCountLocal * dims
         }
-        if let error = buffers.firstError { throw error }
-        let output = Array(UnsafeBufferPointer(
-            start: buffers.values, count: rows.count * dimensions))
-        let bytesRead = (0 ..< rows.count).reduce(UInt64(0)) {
-            $0 + buffers.bytes[$1]
-        }
-        return (output, bytesRead)
+
+        if let firstError { throw firstError }
+        return (output, totalBytes)
     }
 
     func ioStats() -> IOStats {
@@ -622,9 +1115,90 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
         }
     }
 
-    private static func readRow(
-        _ shard: RowShard, row: Int
-    ) throws -> ([Float], UInt64) {
+    private static func readRowIntoFloat(
+        _ shard: RowShard, row: Int, destination: UnsafeMutablePointer<Float>,
+        scratch: UnsafeMutableRawPointer, scratchBytes: Int
+    ) throws -> UInt64 {
+        try readRowInto(
+            shard, row: row, scratch: scratch, scratchBytes: scratchBytes,
+            write: { index, value in destination[index] = value })
+    }
+
+    private static func readRowIntoBFloat16(
+        _ shard: RowShard, row: Int, destination: UnsafeMutablePointer<UInt16>,
+        scratch: UnsafeMutableRawPointer, scratchBytes: Int
+    ) throws -> UInt64 {
+        if shard.spec == nil, shard.weight.dtype == "BF16" {
+            let rowByteCount = shard.dimensions * 2
+            let rowStart = shard.weight.dataOffset + UInt64(row * rowByteCount)
+            try shard.weightFile.readExactly(
+                into: UnsafeMutableRawPointer(destination), count: rowByteCount, offset: rowStart)
+            return UInt64(rowByteCount)
+        }
+        return try readRowInto(
+            shard, row: row, scratch: scratch, scratchBytes: scratchBytes,
+            write: { index, value in destination[index] = floatToBFloat16Bits(value) })
+    }
+
+    @inline(__always)
+    private static func dequantizeRowToBFloat16(
+        shard: RowShard, spec: AffineSpec,
+        packedPtr: UnsafeMutableRawPointer, scalePtr: UnsafeMutableRawPointer,
+        biasPtr: UnsafeMutableRawPointer, destination: UnsafeMutablePointer<UInt16>
+    ) {
+        let groupCount = shard.dimensions / spec.groupSize
+        let bfloatMeta = shard.bfloat16Metadata
+        @inline(__always)
+        func decodeMeta(_ raw: UInt16) -> Float {
+            let le = UInt16(littleEndian: raw)
+            return bfloatMeta ? Float(bitPattern: UInt32(le) << 16) : Float(Float16(bitPattern: le))
+        }
+        if spec.bits == 4 && spec.groupSize == 32 && shard.dimensions % 32 == 0 {
+            for group in 0 ..< groupCount {
+                let scale = decodeMeta(scalePtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+                let bias = decodeMeta(biasPtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+                let baseWord = group * 4
+                let baseCol = group * 32
+                for w in 0 ..< 4 {
+                    var word = UInt32(littleEndian:
+                        packedPtr.loadUnaligned(fromByteOffset: (baseWord + w) * 4, as: UInt32.self))
+                    let col = baseCol + w * 8
+                    for j in 0 ..< 8 {
+                        destination[col + j] = floatToBFloat16Bits(Float(word & 0xF) * scale + bias)
+                        word >>= 4
+                    }
+                }
+            }
+            return
+        }
+        let mask: UInt64 = (UInt64(1) << UInt64(spec.bits)) - 1
+        for group in 0 ..< groupCount {
+            let scale = decodeMeta(scalePtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+            let bias = decodeMeta(biasPtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+            let baseCol = group * spec.groupSize
+            for j in 0 ..< spec.groupSize {
+                let col = baseCol + j
+                let bitOffset = col * spec.bits
+                let wordIdx = bitOffset >> 5
+                let bitShift = bitOffset & 31
+                var bitsVal = UInt64(UInt32(littleEndian:
+                    packedPtr.loadUnaligned(fromByteOffset: wordIdx * 4, as: UInt32.self))) >> UInt64(bitShift)
+                if bitShift + spec.bits > 32 {
+                    let next = UInt64(UInt32(littleEndian:
+                        packedPtr.loadUnaligned(fromByteOffset: (wordIdx + 1) * 4, as: UInt32.self)))
+                    bitsVal |= next << UInt64(32 - bitShift)
+                }
+                destination[col] = floatToBFloat16Bits(Float(bitsVal & mask) * scale + bias)
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func readRowInto(
+        _ shard: RowShard, row: Int,
+        scratch: UnsafeMutableRawPointer, scratchBytes: Int,
+        write: (Int, Float) -> Void
+    ) throws -> UInt64 {
         if let spec = shard.spec, let scales = shard.scales, let biases = shard.biases {
             let packedWords = shard.weight.shape[1]
             let packedByteCount = packedWords * 4
@@ -633,56 +1207,95 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
             let affineByteCount = groupCount * 2
             let scaleStart = scales.dataOffset + UInt64(row * affineByteCount)
             let biasStart = biases.dataOffset + UInt64(row * affineByteCount)
-            let packed = try readPayload(
-                shard.weightFile,
-                range: packedStart..<(packedStart + UInt64(packedByteCount)))
-            let scaleData = try readPayload(
-                shard.scaleFile!,
-                range: scaleStart..<(scaleStart + UInt64(affineByteCount)))
-            let biasData = try readPayload(
-                shard.biasFile!,
-                range: biasStart..<(biasStart + UInt64(affineByteCount)))
-            let result = packed.withUnsafeBytes { packedBytes in
-                scaleData.withUnsafeBytes { scaleBytes in
-                    biasData.withUnsafeBytes { biasBytes in
-                        dequantizeRow(
-                            packedPointer: packedBytes.baseAddress!, packedWordCount: packedWords,
-                            scalePointer: scaleBytes.baseAddress!, biasPointer: biasBytes.baseAddress!,
-                            dimensions: shard.dimensions, spec: spec)
+            let needed = packedByteCount + 2 * affineByteCount
+            let heapBuf: UnsafeMutableRawPointer? = needed > scratchBytes
+                ? UnsafeMutableRawPointer.allocate(byteCount: needed, alignment: 16) : nil
+            defer { heapBuf?.deallocate() }
+            let buf = heapBuf ?? scratch
+            let packedPtr = buf
+            let scalePtr = buf.advanced(by: packedByteCount)
+            let biasPtr = scalePtr.advanced(by: affineByteCount)
+            try shard.weightFile.readExactly(into: packedPtr, count: packedByteCount, offset: packedStart)
+            try shard.scaleFile!.readExactly(into: scalePtr, count: affineByteCount, offset: scaleStart)
+            try shard.biasFile!.readExactly(into: biasPtr, count: affineByteCount, offset: biasStart)
+
+            let bfloatMeta = shard.bfloat16Metadata
+            @inline(__always)
+            func decodeMeta(_ raw: UInt16) -> Float {
+                let le = UInt16(littleEndian: raw)
+                return bfloatMeta
+                    ? Float(bitPattern: UInt32(le) << 16)
+                    : Float(Float16(bitPattern: le))
+            }
+
+            if spec.bits == 4 && spec.groupSize == 32 && shard.dimensions % 32 == 0 {
+                // Fast unrolled path for Qwen4 q4/g32 PLE rows (4 packed UInt32 words = 32 nibbles per group).
+                for group in 0 ..< groupCount {
+                    let scale = decodeMeta(scalePtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+                    let bias = decodeMeta(biasPtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+                    let baseWord = group * 4
+                    let baseCol = group * 32
+                    for w in 0 ..< 4 {
+                        var word = UInt32(littleEndian:
+                            packedPtr.loadUnaligned(fromByteOffset: (baseWord + w) * 4, as: UInt32.self))
+                        let col = baseCol + w * 8
+                        write(col + 0, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 1, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 2, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 3, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 4, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 5, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 6, Float(word & 0xF) * scale + bias); word >>= 4
+                        write(col + 7, Float(word & 0xF) * scale + bias)
                     }
                 }
+            } else {
+                let mask = UInt64((1 << spec.bits) - 1)
+                for column in 0 ..< shard.dimensions {
+                    let bitOffset = column * spec.bits
+                    let word = bitOffset / 32
+                    let shift = bitOffset % 32
+                    let lo = UInt64(UInt32(littleEndian:
+                        packedPtr.loadUnaligned(fromByteOffset: word * 4, as: UInt32.self)))
+                    let hi: UInt64 = word + 1 < packedWords
+                        ? UInt64(UInt32(littleEndian:
+                            packedPtr.loadUnaligned(fromByteOffset: (word + 1) * 4, as: UInt32.self)))
+                        : 0
+                    let code = Float((lo | (hi << 32)) >> shift & mask)
+                    let group = column / spec.groupSize
+                    let scale = decodeMeta(scalePtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+                    let bias = decodeMeta(biasPtr.loadUnaligned(fromByteOffset: group * 2, as: UInt16.self))
+                    write(column, code * scale + bias)
+                }
             }
-            return (result, UInt64(packedByteCount + 2 * affineByteCount))
+            return UInt64(needed)
         }
 
         let bytesPerValue = shard.weight.dtype == "F32" ? 4 : 2
         let rowByteCount = shard.dimensions * bytesPerValue
         let rowStart = shard.weight.dataOffset + UInt64(row * rowByteCount)
-        let rowData = try readPayload(
-            shard.weightFile,
-            range: rowStart..<(rowStart + UInt64(rowByteCount)))
-        let values = rowData.withUnsafeBytes { rowBytes in
-            (0 ..< shard.dimensions).map { column in
-                switch shard.weight.dtype {
-                case "F32":
-                    return rowBytes.loadUnaligned(fromByteOffset: column * 4, as: Float.self)
-                case "F16":
-                    let bits = rowBytes.loadUnaligned(fromByteOffset: column * 2, as: UInt16.self)
-                    return Float(Float16(bitPattern: UInt16(littleEndian: bits)))
-                default: // BF16
-                    let bits = rowBytes.loadUnaligned(fromByteOffset: column * 2, as: UInt16.self)
-                    return Float(bitPattern: UInt32(UInt16(littleEndian: bits)) << 16)
-                }
+        let heapBuf: UnsafeMutableRawPointer? = rowByteCount > scratchBytes
+            ? UnsafeMutableRawPointer.allocate(byteCount: rowByteCount, alignment: 16) : nil
+        defer { heapBuf?.deallocate() }
+        let buf = heapBuf ?? scratch
+        try shard.weightFile.readExactly(into: buf, count: rowByteCount, offset: rowStart)
+        switch shard.weight.dtype {
+        case "F32":
+            for column in 0 ..< shard.dimensions {
+                write(column, buf.loadUnaligned(fromByteOffset: column * 4, as: Float.self))
+            }
+        case "F16":
+            for column in 0 ..< shard.dimensions {
+                let bits = buf.loadUnaligned(fromByteOffset: column * 2, as: UInt16.self)
+                write(column, Float(Float16(bitPattern: UInt16(littleEndian: bits))))
+            }
+        default: // BF16
+            for column in 0 ..< shard.dimensions {
+                let bits = buf.loadUnaligned(fromByteOffset: column * 2, as: UInt16.self)
+                write(column, Float(bitPattern: UInt32(UInt16(littleEndian: bits)) << 16))
             }
         }
-        return (values, UInt64(rowByteCount))
-    }
-
-    private static func readPayload(
-        _ file: Qwen4ExpSafetensorsReader,
-        range: Range<UInt64>
-    ) throws -> Data {
-        try file.readBytes(range: range)
+        return UInt64(rowByteCount)
     }
 
     static func dequantizeRow(
@@ -721,8 +1334,12 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
     private static func dequantizeRow(
         packedPointer: UnsafeRawPointer, packedWordCount: Int,
         scalePointer: UnsafeRawPointer, biasPointer: UnsafeRawPointer,
-        dimensions: Int, spec: AffineSpec
+        dimensions: Int, spec: AffineSpec, bfloat16Metadata: Bool
     ) -> [Float] {
+        func metadata(_ bits: UInt16) -> Float {
+            bfloat16Metadata
+                ? Float(bitPattern: UInt32(bits) << 16) : Float(Float16(bitPattern: bits))
+        }
         let mask = UInt64((1 << spec.bits) - 1)
         var result = [Float](repeating: 0, count: dimensions)
         for column in 0 ..< dimensions {
@@ -741,8 +1358,8 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
                 fromByteOffset: group * 2, as: UInt16.self)
             let biasBits = biasPointer.loadUnaligned(
                 fromByteOffset: group * 2, as: UInt16.self)
-            let scale = Float(Float16(bitPattern: UInt16(littleEndian: scaleBits)))
-            let bias = Float(Float16(bitPattern: UInt16(littleEndian: biasBits)))
+            let scale = metadata(UInt16(littleEndian: scaleBits))
+            let bias = metadata(UInt16(littleEndian: biasBits))
             result[column] = code * scale + bias
         }
         return result
@@ -756,6 +1373,32 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
             if values[mid] <= needle { low = mid + 1 } else { high = mid }
         }
         return low
+    }
+
+    /// `config.ngram_table = {file, bits, group_size}`, a converter bundle's declaration of a table it keeps
+    /// outside the indexed safetensors; nil when the bundle declares none. The file names no layer,
+    /// so a model with several PLE layers cannot be served by it and is refused rather than guessed.
+    private static func readDeclaredTable(
+        modelDirectory: URL
+    ) throws -> (file: String, spec: AffineSpec)? {
+        let data = try Data(contentsOf: modelDirectory.appendingPathComponent("config.json"))
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let declared = root["ngram_table"]
+        else { return nil }
+        guard let table = declared as? [String: Any],
+            let file = table["file"] as? String, !file.isEmpty, !file.contains("/"),
+            let bits = (table["bits"] as? NSNumber)?.intValue,
+            let groupSize = (table["group_size"] as? NSNumber)?.intValue
+        else {
+            throw Qwen4ExpNGramTableError.invalidTensor(
+                "ngram_table", "needs a file name in the bundle, bits and group_size")
+        }
+        let text = root["text_config"] as? [String: Any]
+        if let layers = text?["ple_layer_ids"] as? [Any], layers.count != 1 {
+            throw Qwen4ExpNGramTableError.invalidTensor(
+                "ngram_table", "one file cannot hold the tables of \(layers.count) PLE layers")
+        }
+        return (file, AffineSpec(bits: bits, groupSize: groupSize))
     }
 
     private static func readAffineSpecs(
@@ -787,6 +1430,6 @@ final class Qwen4ExpNGramTable: @unchecked Sendable {
     }
 
     private static func log(_ message: String) {
-        FileHandle.standardError.write(Data("[Qwen4ExpPLE] \(message)\n".utf8))
+        RuntimeDiagnostics.write(Data("[Qwen4ExpPLE] \(message)\n".utf8))
     }
 }

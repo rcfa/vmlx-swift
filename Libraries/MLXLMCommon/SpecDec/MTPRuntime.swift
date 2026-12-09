@@ -159,7 +159,10 @@ public struct NativeMTPTuning: Codable, Sendable, Equatable {
             !manualBlocked,
             quantizationBits == 4,
             modelTypes.map(Self.normalizeModelType).contains(where: {
-                ["qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text"].contains($0)
+                [
+                    "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text",
+                    "qwen4_moe", "qwen4_moe_text", "qwen4moe", "qwen4moe_text",
+                ].contains($0)
             }),
             artifact?.lowercased().contains("binary commit 447a6a2b") == true,
             reason?.lowercased() == "measured slower than ar at all depths",
@@ -707,9 +710,11 @@ public struct NativeMTPForwardResult {
     }
 }
 
-/// Capability exposed only by loaded models that have a real native MTP head.
-/// A model whose verify cost curve makes deep drafts lose: adaptive requests are bounded by this
-/// ceiling (``VMLX_MTP_DEPTH_CAP`` still overrides). Fixed requests are unaffected.
+/// A model whose verifier cannot check drafts deeper than this exactly declares it here: it becomes the
+/// runtime's top rung for adaptive requests (``NativeMTPDepthPolicy/runtimeTopRung(model:environment:)``;
+/// ``VMLX_MTP_DEPTH_CAP`` still overrides). A CORRECTNESS bound only: a measured cost curve or "best depth"
+/// is never declared here (no hard draft depth: the adaptive controller demotes a losing depth, it is not
+/// capped below it). Fixed requests are unaffected.
 public protocol NativeMTPAdaptiveCeilingModel {
     var nativeMTPAdaptiveDepthCeiling: Int { get }
 }
@@ -928,17 +933,26 @@ public enum NativeMTPActivation {
         else {
             throw NativeMTPActivationError.invalidConfigData
         }
-        scrubMTPKeys(in: &object)
+        let topType = normalize((object["model_type"] as? String) ?? "")
+        let scrubNextN = (topType == "bailing_moe_v3_vl" || topType == "bailingmoev3vl")
+        scrubMTPKeys(in: &object, includeNextN: scrubNextN)
         if var textConfig = object["text_config"] as? [String: Any] {
-            scrubMTPKeys(in: &textConfig)
+            scrubMTPKeys(in: &textConfig, includeNextN: scrubNextN)
             object["text_config"] = textConfig
         }
         return try JSONSerialization.data(withJSONObject: object)
     }
 
-    private static func scrubMTPKeys(in object: inout [String: Any]) {
+    private static func scrubMTPKeys(in object: inout [String: Any], includeNextN: Bool) {
         if object["mtp_num_hidden_layers"] != nil {
             object["mtp_num_hidden_layers"] = 0
+        }
+        if var nestedMTP = object["mtp"] as? [String: Any], nestedMTP["num_hidden_layers"] != nil {
+            nestedMTP["num_hidden_layers"] = 0
+            object["mtp"] = nestedMTP
+        }
+        if includeNextN, object["num_nextn_predict_layers"] != nil {
+            object["num_nextn_predict_layers"] = 0
         }
     }
 
@@ -966,7 +980,8 @@ public enum NativeMTPActivation {
     /// act on no matter which mode the user picked.
     static func isSupportedNativeMTPModelType(_ value: String) -> Bool {
         switch normalize(value) {
-        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text":
+        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text",
+             "qwen4_moe", "qwen4_moe_text", "qwen4moe", "qwen4moe_text":
             return true
         case "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
              "qwen3_6", "qwen3_6_text", "qwen3_6_moe", "qwen3_6_moe_text",
@@ -974,6 +989,8 @@ public enum NativeMTPActivation {
              "qwen36", "qwen36_text", "qwen36_moe", "qwen36_moe_text":
             return true
         case "nemotron_h", "nemotronh", "nemotron_h_text", "nemotronh_text":
+            return true
+        case "bailing_moe_v3_vl", "bailingmoev3vl":
             return true
         default:
             return false
@@ -1161,11 +1178,21 @@ public enum NativeMTPAutoDecodePolicy {
             let supersededBlockEvidence =
                 status.isLegacyBlockSuperseded
                 ? ["legacy_block=superseded_by_qwen4_exp_q4_row_parity_fix"] : []
+            let familyLabel: String
+            if Self.isBailingMoeV3VLTopology(config) {
+                familyLabel = "Ling-3.2-Air"
+            } else if Self.isOrnith122BTopology(config) {
+                familyLabel = "Ornith 1.5 122B"
+            } else if Self.isBonsai25HadamardTopology(config) {
+                familyLabel = "Bonsai 2.5 27B"
+            } else {
+                familyLabel = "Qwen3.8 Flash-Next"
+            }
             return NativeMTPAutoDecodeRecommendation(
                 depth: familyColdStartDepth,
                 verifierMode: nil,
                 reason:
-                    "Measured family cold-start depth \(familyColdStartDepth) (\(Self.isOrnith122BTopology(config) ? "Ornith 1.5 122B" : "Qwen3.8 Flash-Next")); live acceptance may adapt downward.",
+                    "Measured family cold-start depth \(familyColdStartDepth) (\(familyLabel)); live acceptance may adapt downward.",
                 evidence: evidence + [
                     "activation=qwen4_exp_measured_family_cold_start",
                     "family_cold_start_depth=\(familyColdStartDepth)",
@@ -1271,6 +1298,15 @@ public enum NativeMTPAutoDecodePolicy {
         // topology (never a path or name); a bundle's explicit tuning block still wins, and the request's
         // adaptive controller still falls back to AR on a workload that does not accept drafts.
         if isOrnith122BTopology(config) { return ornith122BColdStartDepth }
+        // Bonsai 2.5 27B Hadamard (dense Qwen 3.5, 64 layers x 5120, 2-bit Hadamard + Prism MTP v2):
+        // row-exact 2-bit verify + fused FWHT + HadamardProjectionGroup + post-norm hidden detection;
+        // cold-start at depth 2 and let the Adaptive controller scale or fall back per workload.
+        if isBonsai25HadamardTopology(config) { return bonsai25ColdStartDepth }
+        // Ling-3.2-Air (bailing_moe_v3_vl, 42 layers [35 KDA + 7 MLA] x 2560, 512 experts / top-8,
+        // layer-42 native MTP head): staged verify (`DFlash2StagedVerifyRollbackModel`) measured
+        // +25% on M5 Max (52.6 -> 65.7 tok/s) and +34% on M5 Ultra (70.2 -> 94.1 tok/s MXFP4;
+        // 71.0 -> 81.5 tok/s FP8) under bundle-default T=1.0 sampling.
+        if isBailingMoeV3VLTopology(config) { return bailingMoeV3VLColdStartDepth }
         // Nemotron's row-exact verifier and LiLiCorr proposer still need an
         // in-app speedup measurement. Physical head presence establishes
         // capability, not profitability. Keep Auto tuning-file driven;
@@ -1279,6 +1315,34 @@ public enum NativeMTPAutoDecodePolicy {
     }
 
     static let ornith122BColdStartDepth = 1
+    static let bonsai25ColdStartDepth = 2
+    static let bailingMoeV3VLColdStartDepth = 1
+
+    static func isBailingMoeV3VLTopology(_ config: [String: Any]?) -> Bool {
+        guard let config else { return false }
+        let topType = normalize((config["model_type"] as? String) ?? "")
+        guard topType == "bailing_moe_v3_vl" || topType == "bailingmoev3vl" else { return false }
+        let text = (config["text_config"] as? [String: Any]) ?? config
+        func int(_ key: String) -> Int? { (text[key] as? NSNumber)?.intValue }
+        return int("hidden_size") == 2560 && int("num_hidden_layers") == 42
+            && int("num_experts") == 512 && int("num_experts_per_tok") == 8
+            && (int("num_nextn_predict_layers") ?? 0) >= 1
+    }
+
+    static func isBonsai25HadamardTopology(_ config: [String: Any]?) -> Bool {
+        guard let config else { return false }
+        let topType = normalize((config["model_type"] as? String) ?? "")
+        let hasHadamard = config["hadamard"] != nil || topType == JangLoader.prismHadamardModelType
+        guard hasHadamard else { return false }
+        let text = (config["text_config"] as? [String: Any]) ?? config
+        func int(_ key: String) -> Int? { (text[key] as? NSNumber)?.intValue }
+        let modelType = normalize((text["model_type"] as? String) ?? topType)
+        return (modelType == "qwen3_5_text" || modelType == "qwen3_5"
+            || topType == JangLoader.prismHadamardModelType)
+            && int("hidden_size") == 5120 && int("num_hidden_layers") == 64
+            && (int("num_experts") ?? 0) == 0
+            && (int("mtp_num_hidden_layers") ?? 0) >= 1
+    }
 
     static func isOrnith122BTopology(_ config: [String: Any]?) -> Bool {
         guard let config else { return false }
@@ -1293,7 +1357,8 @@ public enum NativeMTPAutoDecodePolicy {
 
     private static func isQwen4ExpModelType(_ value: String) -> Bool {
         switch normalize(value) {
-        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text":
+        case "qwen4_exp", "qwen4_exp_text", "qwen4exp", "qwen4exp_text",
+             "qwen4_moe", "qwen4_moe_text", "qwen4moe", "qwen4moe_text":
             return true
         default:
             return false
@@ -1487,9 +1552,7 @@ public enum NativeMTPPhaseDiagnostics {
     private static let storage = Storage()
 
     public static var enabled: Bool {
-        let env = ProcessInfo.processInfo.environment
-        return env["VMLX_NATIVE_MTP_PHASE_DIAG"] == "1"
-            || env["VMLINUX_NATIVE_MTP_PHASE_DIAG"] == "1"
+        RuntimeEnvironment.value("VMLX_NATIVE_MTP_PHASE_DIAG") == "1"
     }
 
     public static func reset() {
@@ -1786,7 +1849,7 @@ public struct MTPRecursiveDraftContract: Codable, Sendable, Equatable {
         return Int(ceil(Double(outputTokens) / Double(maxCommittedTokensPerVerify)))
     }
 
-    public static let mtplxDepth3 = MTPRecursiveDraftContract(depth: 3)
+    public static let recursiveDepth3 = MTPRecursiveDraftContract(depth: 3)
 }
 
 /// No-load MTP/VL inspector. It reads JSON metadata and safetensors headers only;
@@ -1810,7 +1873,17 @@ public enum MTPBundleInspector {
             config: config,
             jangConfig: jangConfig)
         let tensorNames = try loadTensorNames(from: modelDirectory)
-        let mtpNames = tensorNames.filter { isMTPName($0, mtpLayerPrefixes: mtpLayerPrefixes) }
+        var mtpNames = tensorNames.filter { isMTPName($0, mtpLayerPrefixes: mtpLayerPrefixes) }
+        let prismHead = PrismNativeMTP.sidecar(at: modelDirectory)
+        let hasPrismHead = FileManager.default.fileExists(atPath: prismHead.path)
+            ? try JangLoader.loadHadamardRuntimeContract(at: modelDirectory)?.supportsPrismV2MTP == true
+            : false
+        if hasPrismHead {
+            guard mtpNames.isEmpty else {
+                throw JangLoaderError.invalidConfig("Prism bundle declares both inline and sidecar MTP tensors")
+            }
+            mtpNames = try PrismNativeMTP.translatedNames(safetensorsHeaderNames(prismHead))
+        }
         let visionNames = tensorNames.filter(isVisionName)
         let tuningLoad = loadNativeMTPTuning(from: modelDirectory)
         let nativeMTPTuning: NativeMTPTuning? = {
@@ -1826,12 +1899,13 @@ public enum MTPBundleInspector {
         // bundle's MTP artifact when it has no recursive head: its own config and shard headers
         // are the physical evidence, read the same way as the target's.
         let blockDrafter = inspectBlockDrafter(modelDirectory: modelDirectory, config: config)
-        let configuredLayers = Swift.max(headLayers, blockDrafter?.layers ?? 0)
+        let configuredLayers = Swift.max(headLayers, blockDrafter?.layers ?? 0, hasPrismHead ? 1 : 0)
         let runtimeMode = jangConfig?.runtime.mtpMode ?? .none
         let runtimeBundleHasMTP = jangConfig?.runtime.bundleHasMTP ?? false
         let metadataClaimsMTP = runtimeBundleHasMTP || runtimeMode != .none || configuredLayers > 0
         let bundleHasMTP = !mtpNames.isEmpty || blockDrafter != nil
         var statusEvidence = evidence
+        if hasPrismHead { statusEvidence.append(PrismNativeMTP.evidence) }
         if let blockDrafter {
             statusEvidence.append(
                 "block_drafter=lilicorr layers=\(blockDrafter.layers) tensors=\(blockDrafter.names.count)")
@@ -1949,6 +2023,11 @@ public enum MTPBundleInspector {
                 note(
                     intValue(textConfig["mtp_num_hidden_layers"]),
                     "text_config.mtp_num_hidden_layers")
+                if let nestedMTP = textConfig["mtp"] as? [String: Any] {
+                    note(
+                        intValue(nestedMTP["num_hidden_layers"]),
+                        "text_config.mtp.num_hidden_layers")
+                }
             }
 
             let topBaseLayers = intValue(config["num_hidden_layers"])
